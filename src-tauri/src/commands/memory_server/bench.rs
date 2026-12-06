@@ -632,6 +632,57 @@ async fn a_session_can_wait_for_another_sessions_write(w: World) -> Result<(), S
     )
 }
 
+/// Two agents record opposite rules under one key. The second replaces the
+/// first after reading it; the first rule is kept, both are flagged as
+/// conflicting, and the second agent is told.
+async fn a_displaced_rule_is_kept_and_flagged(w: World) -> Result<(), String> {
+    let (_, first) = call(
+        &w.a,
+        "memory_remember",
+        json!({"kind": "decision", "key": "seq-type",
+               "content": "Helpers return a list, never a tuple"}),
+    )
+    .await;
+    let (_, second) = call(
+        &w.b,
+        "memory_remember",
+        json!({"kind": "decision", "key": "seq-type",
+               "content": "Helpers return a tuple, never a list",
+               "expected_revision": first["entry"]["revision"]}),
+    )
+    .await;
+    // The session that displaced the rule cannot dismiss it: the user decides.
+    let kept = second["displaced"]["id"].clone();
+    let (wrong_refused, _) = call(
+        &w.b,
+        "memory_feedback",
+        json!({"id": kept, "verdict": "wrong"}),
+    )
+    .await;
+    let (forget_refused, _) = call(&w.b, "memory_forget", json!({"id": kept})).await;
+    if !(wrong_refused && forget_refused) {
+        return Err("the displacing session dismissed the rule it displaced".into());
+    }
+    let (_, found) = call(
+        &w.a,
+        "memory_search",
+        json!({"query": "helpers tuple list"}),
+    )
+    .await;
+    let entries = found["entries"].as_array().cloned().unwrap_or_default();
+    let flagged = |text: &str| {
+        entries.iter().any(|e| {
+            e["content"] == text && e["conflicts"].as_array().is_some_and(|c| !c.is_empty())
+        })
+    };
+    check(
+        second["displaced"]["id"].is_i64()
+            && flagged("Helpers return a list, never a tuple")
+            && flagged("Helpers return a tuple, never a list"),
+        || format!("second {second}\nfound {found}"),
+    )
+}
+
 async fn memory_why_names_the_session_that_wrote_a_file(w: World) -> Result<(), String> {
     use crate::commands::memory_capture::test_support::Recording;
     let mut rec = Recording::open_turn(&w.project, "s-a", "claude-code", "Move auth to EdDSA");
@@ -724,6 +775,9 @@ fn probes() -> Vec<(&'static str, Milestone, Probe)> {
         }),
         ("a_session_can_wait_for_another_sessions_write", M4, |w| {
             Box::pin(a_session_can_wait_for_another_sessions_write(w))
+        }),
+        ("a_displaced_rule_is_kept_and_flagged", M4, |w| {
+            Box::pin(a_displaced_rule_is_kept_and_flagged(w))
         }),
     ]
 }

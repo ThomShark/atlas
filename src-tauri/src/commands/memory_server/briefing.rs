@@ -496,6 +496,13 @@ pub(super) fn entry_json(e: &Entry) -> Value {
     if e.is_candidate() {
         value["candidate"] = json!(true);
     }
+    // A wording another session displaced is kept under `key~revision`:
+    // say what it is the earlier wording of.
+    if let Some((key, rev)) = e.key.rsplit_once('~') {
+        if !key.is_empty() && !rev.is_empty() && rev.bytes().all(|c| c.is_ascii_digit()) {
+            value["earlierWordingOf"] = json!({ "key": key, "revision": rev.parse::<i64>().ok() });
+        }
+    }
     value
 }
 
