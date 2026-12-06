@@ -491,6 +491,16 @@ impl Default for SharedMemoryStore {
     }
 }
 
+/// Whether `key` is the key the record gives a displaced wording of the
+/// memory keyed `original`: `original~<revision>`.
+fn is_displaced_copy_of(key: &str, original: &str) -> bool {
+    !original.is_empty()
+        && key
+            .strip_prefix(original)
+            .and_then(|rest| rest.strip_prefix('~'))
+            .is_some_and(|rev| !rev.is_empty() && rev.bytes().all(|c| c.is_ascii_digit()))
+}
+
 impl SharedMemoryStore {
     pub fn new() -> Self {
         Self::with_clock(Arc::new(now_ms))
@@ -1268,6 +1278,38 @@ impl SharedMemoryStore {
         let now = (self.inner.clock)();
         let (lo, hi) = (a.min(b), a.max(b));
         let e = |e: anyhow::Error| format!("{e:#}");
+        // Keeping the earlier wording that another session displaced: it goes
+        // back under the original key (one more revision there) and its copy
+        // is archived, so the memory keeps the key every writer uses.
+        let (winner, loser) = match keep {
+            "a" => (Some(a), Some(b)),
+            "b" => (Some(b), Some(a)),
+            _ => (None, None),
+        };
+        if let (Some(winner), Some(loser)) = (winner, loser) {
+            let copy = store.peek(winner).map_err(e)?;
+            let original = store.peek(loser).map_err(e)?;
+            if let (Some(copy), Some(original)) = (copy, original) {
+                if is_displaced_copy_of(&copy.key, &original.key) {
+                    store
+                        .edit(original.id, &copy.content, USER_SOURCE, now)
+                        .map_err(e)?;
+                    store.archive(&[copy.id], now).map_err(e)?;
+                    store
+                        .link(
+                            original.id,
+                            copy.id,
+                            record::LINK_SUPERSEDES,
+                            now,
+                            USER_SOURCE,
+                        )
+                        .map_err(e)?;
+                    let removed = store.unlink(lo, hi, record::LINK_CONTRADICTS).map_err(e)?;
+                    self.announce_ids(&store, &[a, b]);
+                    return Ok(removed);
+                }
+            }
+        }
         match keep {
             "a" => {
                 store.archive(&[b], now).map_err(e)?;
@@ -2801,5 +2843,57 @@ mod tests {
             .entry;
         let paths: Vec<String> = entry.citations().into_iter().map(|c| c.path).collect();
         assert_eq!(paths, vec!["src/auth.rs".to_string()]);
+    }
+
+    /// Keeping the wording another session displaced puts it back under the
+    /// original key and archives its copy; keeping the newer one archives
+    /// the copy as before.
+    #[test]
+    fn keeping_a_displaced_wording_restores_it_under_its_key() {
+        let p = temp_project("resolve-kept");
+        let memory = SharedMemoryStore::new();
+        let a = Writer {
+            agent: "claude-code".into(),
+            session_id: "s-a".into(),
+        };
+        let b = Writer {
+            agent: "codex".into(),
+            session_id: "s-b".into(),
+        };
+        let first = memory
+            .remember(
+                &p,
+                &a,
+                EntryKind::Decision,
+                "Helpers return a list, never a tuple",
+                "seq",
+                None,
+                &[],
+            )
+            .unwrap();
+        let second = memory
+            .remember(
+                &p,
+                &b,
+                EntryKind::Decision,
+                "Helpers return a tuple, never a list",
+                "seq",
+                Some(first.entry.rev),
+                &[],
+            )
+            .unwrap();
+        let copy = second.displaced.expect("kept");
+        let original = second.entry.id;
+        assert!(memory.resolve_conflict(&p, copy, original, "a").unwrap());
+        let store = store_for(&p).unwrap();
+        let restored = store.peek(original).unwrap().unwrap();
+        assert_eq!(restored.key, "seq");
+        assert_eq!(restored.content, "Helpers return a list, never a tuple");
+        assert_eq!(
+            store.peek(copy).unwrap().unwrap().state,
+            record::State::Archived
+        );
+        assert!(store.links(record::LINK_CONTRADICTS).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&p);
     }
 }

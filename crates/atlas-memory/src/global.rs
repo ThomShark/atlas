@@ -183,9 +183,17 @@ pub fn promote_facts(store: &RecordStore) -> Result<usize> {
 /// Injectable-dir form of [`promote_facts`] (tests pass a temp dir).
 pub fn promote_facts_in(global_dir: &Path, store: &RecordStore) -> Result<usize> {
     let facts = store.list(EntryKind::Fact, store.count(EntryKind::Fact)?, Origin::Any)?;
+    // A fact in an open contradiction is not promoted (and a promoted one
+    // is no longer held here) until the user settles it.
+    let in_conflict: BTreeSet<i64> = store
+        .links(crate::record::LINK_CONTRADICTS)?
+        .into_iter()
+        .flat_map(|(a, b)| [a, b])
+        .collect();
     let items: Vec<Candidate> = facts
         .into_iter()
         .filter(|e| e.state == State::Active && e.confidence >= PROMOTION_MIN_CONFIDENCE)
+        .filter(|e| !in_conflict.contains(&e.id))
         .map(|e| Candidate {
             content_hash: e.content_hash,
             content: e.content,
@@ -821,5 +829,31 @@ mod tests {
             });
         assert!(kept, "the corrupt ledger is kept for inspection");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A fact in an open contradiction is not promoted: only one of the two
+    /// repositories offers it, so it stays local until the user settles it.
+    #[test]
+    fn a_fact_in_an_open_contradiction_is_not_promoted() {
+        let base = tmp_dir("in-conflict");
+        let global = base.join("global");
+        let a = repository(&base, "a", &[("Always use tabs", 0.9)]);
+        let b = repository(
+            &base,
+            "b",
+            &[("Always use tabs", 0.9), ("Never use tabs", 0.9)],
+        );
+        let ids: Vec<i64> = b
+            .list(EntryKind::Fact, 10, Origin::Any)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        b.link(ids[0], ids[1], record::LINK_CONTRADICTS, 5, "atlas")
+            .unwrap();
+        assert_eq!(promote_facts_in(&global, &a).unwrap(), 0);
+        assert_eq!(promote_facts_in(&global, &b).unwrap(), 0, "held back in b");
+        assert!(!md(&global).contains("tabs"));
+        std::fs::remove_dir_all(&base).ok();
     }
 }

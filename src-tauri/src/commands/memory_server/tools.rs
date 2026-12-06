@@ -453,6 +453,35 @@ fn args<T: for<'de> Deserialize<'de>>(
 
 // ── Results ──────────────────────────────────────────────────────────────────
 
+/// A refusal when `grant`'s session tries to dismiss (forget, or call wrong
+/// or stale) memory `id` while `id` is marked as conflicting with a memory
+/// this session wrote last: a session does not settle a conflict it is part
+/// of. The user does, in Memory ▸ Review. `None` when it may go ahead.
+fn settled_by_the_user(grant: &Grant, id: i64) -> Option<CallToolResult> {
+    let store = shared_memory::store_for(&grant.cwd).ok()?;
+    let links = store.links(atlas_memory::record::LINK_CONTRADICTS).ok()?;
+    let own = links.iter().find_map(|&(a, b)| {
+        let other = if a == id {
+            b
+        } else if b == id {
+            a
+        } else {
+            return None;
+        };
+        store
+            .peek(other)
+            .ok()
+            .flatten()
+            .filter(|e| e.session_id == grant.session_id)
+            .map(|e| e.id)
+    })?;
+    Some(tool_error(format!(
+        "not changed: memory {id} is marked as conflicting with memory {own}, which this session \
+         wrote. A session does not settle a conflict it is part of; the user decides between \
+         them. Leave both as they are."
+    )))
+}
+
 fn ok_json(value: Value) -> CallToolResult {
     CallToolResult::success(vec![Content::text(value.to_string())])
 }
@@ -887,6 +916,10 @@ impl MemoryTools {
             Err(refused) => return refused,
         };
         let id = args.id;
+        let check = grant.clone();
+        if let Ok(Some(refused)) = run_blocking(move || settled_by_the_user(&check, id)).await {
+            return refused;
+        }
         let (memory, cwd, session) = (
             self.memory.clone(),
             grant.cwd.clone(),
@@ -1113,10 +1146,21 @@ fn record_call(
                     let one = std::slice::from_ref(&r.entry);
                     let checked = check_entries(sources, &grant.cwd, one);
                     let writers = sources_of(&grant.cwd, one);
-                    ok_json(json!({
+                    let mut out = json!({
                         "outcome": r.outcome.as_str(),
                         "entry": entry_with_sources(&r.entry, &writers, 0, &checked),
-                    }))
+                    });
+                    if let Some(kept) = r.displaced {
+                        out["displaced"] = json!({
+                            "id": kept,
+                            "note": format!(
+                                "This replaced wording another session wrote and dropped it. That \
+                                 wording is kept as memory {kept}, and the two are marked as \
+                                 conflicting until the user decides between them."
+                            ),
+                        });
+                    }
+                    ok_json(out)
                 }
                 Err(e) => tool_error(format!("not remembered: {e}")),
             }
@@ -1132,6 +1176,11 @@ fn record_call(
                     args.verdict
                 ));
             };
+            if verdict != atlas_memory::record::Verdict::Useful {
+                if let Some(refused) = settled_by_the_user(grant, args.id) {
+                    return refused;
+                }
+            }
             let writer = Writer {
                 agent: grant.agent.clone(),
                 session_id: grant.session_id.clone(),

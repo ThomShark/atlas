@@ -1,6 +1,6 @@
 # ADR-0017: Shared memory's revisions are canonical; everything else is a projection
 
-**Status:** Accepted (2026-10-07). Milestone M1 of `docs/superpowers/plans/2026-10-03-memory-system/` (not kept in the repo).
+**Status:** Accepted (2026-10-07). Milestone M1 of `docs/superpowers/plans/2026-10-03-memory-system/` (not kept in the repo). Amended 2026-12-06: a keyed replace by another session that drops its wording keeps that wording as a memory of its own, flagged as conflicting (see "Displaced wordings" below).
 
 **For agents:** if you are changing how shared memory is written, read `crates/atlas-memory/src/record.rs` (`after_write`, `before_delete`, `remember_guarded`, the v5 migration) first. Every write appends a revision; nothing but `clear` and `purge` deletes one.
 
@@ -30,3 +30,17 @@ Agents switching between Claude Code, Codex and the native agent all write into 
 - The record's retrieval core is `crates/atlas-retrieval` (cache keys, the f16 codec, the healing vector file, RRF). It was shared with the code index until ADR-0021 removed that; memory is its only consumer now.
 - Every later write path (expiry, feedback, dream proposals) goes through `after_write`, so it is revisioned and sealed without further work.
 - The reconciler (M2) is built on this: every repair rebuilds a projection from canonical data.
+
+## Displaced wordings (amendment, 2026-12-06)
+
+Refusing a stale writer makes a replacement informed; it does not make it agreeable. In an agent study, two agents given contradictory rules for the same key ended with only the later writer's rule in 20 of 20 runs, with refusal and without: the refused agent read the other rule and wrote its own. The earlier rule survived only in history, and nobody was told.
+
+- When an agent's guarded replace of an entry another session wrote last drops that wording, the dropped wording becomes an active entry of its own: same kind, key `key~revision`, attributed to its original writer, linked to the new entry as `contradicts`. Every read then shows `conflicts` on both, the review queue offers the pair, and the write's result tells the agent.
+- **Dropped** is `displaces` in `record.rs`: fewer than 85% of the old content words, or fewer than 75% of its ordered word pairs, survive in the new text, or the new text says it supersedes an earlier revision. On the 316 recorded replacements of the study it caught all 79 that dropped another writer's decision and fired on 2 of 237 that kept everything. Internal writers (extractor, imports, capture) and a session rewriting its own entry never trigger it.
+- A session may not mark as wrong or stale, or forget, an entry that conflicts with one it wrote: in the study, 4 of 10 told agents settled the conflict in their own favour that way. The user decides.
+- Resolving in the review queue: keeping the displaced wording writes it back under the original key (one revision) and archives the copy; keeping the newer one archives the copy.
+- Purge refuses to erase an entry while a `key~revision` copy still holds one of its wordings, and names the copy: forget and purge it first.
+- Entries in an open contradiction are neither promoted to global memory nor written to the Agent Memory Repo mirror until it is resolved. This applies to contradictions consolidation finds as well.
+
+With the rule and the guard, both rules were still active and flagged at the end of 10 of 10 contradiction runs.
+
