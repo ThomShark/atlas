@@ -371,6 +371,23 @@ const MIN_SIMILARITY: f32 = 0.35;
 /// unicode61, so `JWTs` finds `JWT` and `signing` finds `sign`.
 pub(crate) const FTS_TOKENIZE: &str = "porter unicode61 remove_diacritics 2";
 
+/// The trust prior's rank for an unconfirmed candidate (confirmed memories
+/// take 1). At weight 0.5 the gap is worth about four places of one leg near
+/// the top, so a candidate that a leg ranks first lands at about fifth.
+const CANDIDATE_PRIOR_RANK: usize = 11;
+
+/// How recently a memory was written, as a band from 1 (the last day) to 4
+/// (older than 30 days): the recency prior of search.
+fn recency_band(now: i64, written: i64) -> usize {
+    const DAY: i64 = 86_400_000;
+    match now.saturating_sub(written) {
+        age if age < DAY => 1,
+        age if age < 7 * DAY => 2,
+        age if age < 30 * DAY => 3,
+        _ => 4,
+    }
+}
+
 /// An FTS5 MATCH expression for free text: its words, each quoted, OR-ed.
 /// One- and two-letter words (`is`, `a`, `of`) are left out when the text has
 /// a longer one, so they do not pull in every entry that uses them. `None`
@@ -1814,22 +1831,38 @@ impl RecordStore {
             1.0,
             dense.into_iter().filter(|id| candidates.contains_key(id)),
         );
-        let mut by_trust: Vec<&Entry> = candidates.values().collect();
-        by_trust.sort_by(|a, b| {
-            (a.state == State::Candidate)
-                .cmp(&(b.state == State::Candidate))
-                .then(b.confidence.total_cmp(&a.confidence))
-                .then(a.id.cmp(&b.id))
-        });
-        fusion.prior("trust", 0.5, by_trust.iter().map(|e| e.id));
-        let mut by_recent: Vec<&Entry> = candidates.values().collect();
-        by_recent.sort_by_key(|e| {
-            (
-                std::cmp::Reverse(e.last_used_at.unwrap_or(0).max(e.updated_at)),
-                e.id,
-            )
-        });
-        fusion.prior("recent", 0.3, by_recent.iter().map(|e| e.id));
+        // The priors re-rank what the legs found; they must not out-vote them.
+        // Trust: every confirmed memory shares rank 1, so confirmed memories
+        // are never ordered by anything arbitrary (their id, an agent's 1.0
+        // confidence). An unconfirmed candidate takes rank
+        // `CANDIDATE_PRIOR_RANK`: it moves down a few places, and is not
+        // pushed behind every confirmed memory that shares a word with the
+        // query. (Fusion works on positions, not match strength, so "a few
+        // places" is all the prior can express.)
+        fusion.prior_ranked(
+            "trust",
+            0.5,
+            candidates.values().map(|e| {
+                let rank = if e.state == State::Candidate {
+                    CANDIDATE_PRIOR_RANK
+                } else {
+                    1
+                };
+                (e.id, rank)
+            }),
+        );
+        // Recency: a tie-breaker between memories the legs find about equally
+        // relevant. Coarse age bands of when the memory was written, ranked
+        // 1 to 4, so the whole spread is smaller than one step of a leg. Not
+        // `last_used_at`: search stamps every hit as used, and counting that
+        // would lift whatever an earlier search returned, right or wrong.
+        fusion.prior_ranked(
+            "recent",
+            0.3,
+            candidates
+                .values()
+                .map(|e| (e.id, recency_band(now, e.updated_at))),
+        );
         let hits: Vec<SearchHit> = fusion
             .finish()
             .into_iter()
@@ -5877,6 +5910,154 @@ pub(crate) mod tests {
         );
         assert_eq!(fts_query("CI").as_deref(), Some("\"ci\""));
         assert_eq!(fts_query("!!"), None);
+    }
+
+    /// Many memories share a common word, one names the identifier: the
+    /// priors must not lift the shared-word memories over the match.
+    #[test]
+    fn an_exact_match_is_not_outranked_by_older_or_newer_neighbours() {
+        let root = temp_root("rank-ties");
+        let store = open_scope(&root).unwrap();
+        let day = 86_400_000;
+        let now = 400 * day;
+        for i in 0..60 {
+            let at = now - (i % 50) * day;
+            store
+                .remember(
+                    tool_write(
+                        EntryKind::Fact,
+                        "",
+                        &format!("service {i} retries with backoff"),
+                        at,
+                    ),
+                    at,
+                )
+                .unwrap();
+        }
+        let old = now - 200 * day;
+        store
+            .remember(
+                tool_write(
+                    EntryKind::Fact,
+                    "",
+                    "service zephyr41 retries with backoff",
+                    old,
+                ),
+                old,
+            )
+            .unwrap();
+        for _ in 0..3 {
+            let hits = store
+                .search_explained("zephyr41 retries backoff", &[], 5, now)
+                .unwrap();
+            assert_eq!(
+                hits[0].entry.content,
+                "service zephyr41 retries with backoff"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Search stamps its hits as used. A memory an earlier search returned
+    /// must not be lifted over a better match by that stamp.
+    #[test]
+    fn search_does_not_lift_what_it_returned_before() {
+        let root = temp_root("rank-used");
+        let store = open_scope(&root).unwrap();
+        let day = 86_400_000;
+        let now = 400 * day;
+        let at = now - 100 * day;
+        store
+            .remember(
+                tool_write(EntryKind::Fact, "", "the cache layer uses redis", at),
+                at,
+            )
+            .unwrap();
+        store
+            .remember(
+                tool_write(
+                    EntryKind::Fact,
+                    "",
+                    "the cache layer evicts with lru policy",
+                    at,
+                ),
+                at,
+            )
+            .unwrap();
+        for k in 0..5 {
+            store
+                .search_explained("cache layer redis", &[], 5, now + k)
+                .unwrap();
+        }
+        let hits = store
+            .search_explained("cache layer lru policy", &[], 5, now + 10)
+            .unwrap();
+        assert_eq!(
+            hits[0].entry.content,
+            "the cache layer evicts with lru policy"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An unconfirmed candidate moves down a few places and stays among the
+    /// first hits; it is not pushed behind every confirmed memory that shares
+    /// a word with the query. A confirmed memory as relevant goes first.
+    #[test]
+    fn a_candidate_moves_down_a_few_places_and_not_out_of_sight() {
+        let root = temp_root("rank-candidate");
+        let store = open_scope(&root).unwrap();
+        for i in 0..40 {
+            store
+                .remember(
+                    tool_write(
+                        EntryKind::Fact,
+                        "",
+                        &format!("deploys run nightly, batch {i}"),
+                        1,
+                    ),
+                    1,
+                )
+                .unwrap();
+        }
+        store
+            .upsert(NewEntry {
+                confidence: CANDIDATE_CONFIDENCE,
+                source: CAPTURE_SOURCE.into(),
+                ..tool_write(
+                    EntryKind::Fact,
+                    "c",
+                    "deploys need the quartz421 approval token",
+                    1,
+                )
+            })
+            .unwrap();
+        let pos =
+            |hits: &[SearchHit], text: &str| hits.iter().position(|h| h.entry.content == text);
+        let hits = store
+            .search_explained("quartz421 approval token deploys", &[], 10, 10)
+            .unwrap();
+        let at = pos(&hits, "deploys need the quartz421 approval token")
+            .expect("the candidate is among the first ten");
+        assert!((1..=5).contains(&at), "it moved down a few places, to {at}");
+        store
+            .remember(
+                tool_write(
+                    EntryKind::Fact,
+                    "k",
+                    "deploys need the quartz421 approval token first",
+                    2,
+                ),
+                2,
+            )
+            .unwrap();
+        let hits = store
+            .search_explained("quartz421 approval token deploys", &[], 10, 10)
+            .unwrap();
+        assert_eq!(
+            hits[0].entry.content,
+            "deploys need the quartz421 approval token first"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

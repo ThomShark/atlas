@@ -2220,3 +2220,64 @@ fn memory_search_takes_an_output_budget_like_the_code_tools() {
     assert!(budget["description"].as_str().unwrap().contains("4096"));
     assert_eq!(search["inputSchema"]["required"], json!(["query"]));
 }
+
+/// An unconfirmed candidate that is the only real match is found by
+/// `memory_search`, marked as a candidate, among many confirmed memories that
+/// share a word with the query; a confirmed memory as relevant goes first.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_an_unconfirmed_candidate_and_marks_it() {
+    let project = temp_project("candidate-search");
+    let memory = ticking_memory();
+    let writer = crate::commands::shared_memory::Writer {
+        agent: "claude-code".into(),
+        session_id: "s-old".into(),
+    };
+    for i in 0..40 {
+        memory
+            .remember(
+                &project,
+                &writer,
+                EntryKind::Fact,
+                &format!("Deploys run nightly, batch {i}"),
+                &format!("batch-{i}"),
+                None,
+                &[],
+            )
+            .unwrap();
+    }
+    memory
+        .record_candidate(
+            &project,
+            &writer,
+            EntryKind::Fact,
+            "Deploys need the quartz421 approval token",
+        )
+        .unwrap();
+    let tokens = Arc::new(SessionTokens::default());
+    let server = serve(
+        memory.clone(),
+        tokens.clone(),
+        always_on(),
+        Sources::default(),
+    )
+    .await;
+    let client = connect(
+        &server.url_at(MCP_PATH),
+        &tokens.mint("s1", "codex", &project),
+    )
+    .await
+    .unwrap();
+    let (_, found) = call(
+        &client,
+        "memory_search",
+        json!({"query": "quartz421 approval token deploys"}),
+    )
+    .await;
+    let entries = found["entries"].as_array().cloned().unwrap_or_default();
+    let candidate = entries
+        .iter()
+        .position(|e| e["content"] == "Deploys need the quartz421 approval token")
+        .unwrap_or_else(|| panic!("the candidate is found: {found}"));
+    assert!(candidate < 5, "among the first five: {found}");
+    assert_eq!(entries[candidate]["candidate"], true, "{found}");
+}
