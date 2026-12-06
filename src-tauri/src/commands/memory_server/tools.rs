@@ -836,9 +836,21 @@ impl MemoryTools {
             grant.session_id.clone(),
             self.sources.capture.clone(),
         );
+        let stale = briefing.stale_contents.clone();
         let handoff = run_blocking(move || {
             let store = shared_memory::store_for(&cwd).ok()?;
-            super::briefing::read_handoff(&store, &own, &reader.stores(&cwd))
+            let mut note = super::briefing::read_handoff(&store, &own, &reader.stores(&cwd))?;
+            // A memory whose evidence no longer holds leaves the note as it
+            // leaves the index.
+            for list in [
+                &mut note.decisions,
+                &mut note.failures,
+                &mut note.facts,
+                &mut note.architecture,
+            ] {
+                list.retain(|item| !stale.contains(item));
+            }
+            Some(note)
         })
         .await;
         // Always present, as the tool description promises: `null` when no

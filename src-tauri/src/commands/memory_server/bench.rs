@@ -535,6 +535,41 @@ async fn the_handoff_note_carries_the_last_sessions_decisions(w: World) -> Resul
     )
 }
 
+/// A fact whose citation no longer holds leaves the handoff note as it
+/// leaves the index: the stale arm of the agent study found it reaching the
+/// next agent, unmarked, through the note.
+async fn a_stale_cited_fact_is_not_handed_over(w: World) -> Result<(), String> {
+    let file = std::path::Path::new(&w.project).join("src").join("ttl.rs");
+    std::fs::create_dir_all(file.parent().expect("a parent")).map_err(|e| e.to_string())?;
+    std::fs::write(&file, "pub const TOKEN_TTL_MINUTES: u32 = 15;\n").map_err(|e| e.to_string())?;
+    w.memory.session_started("s-a", "claude-code", &w.project);
+    call(
+        &w.a,
+        "memory_remember",
+        json!({"kind": "fact", "content": "Access tokens live 15 minutes",
+               "evidence": [{"path": "src/ttl.rs", "lines": "1-1"}]}),
+    )
+    .await;
+    w.memory.session_ended("s-a");
+    let in_note = |b: &Value| {
+        b["handoff"]["facts"].as_array().is_some_and(|f| {
+            f.iter()
+                .any(|x| x.as_str().is_some_and(|s| s.contains("15 minutes")))
+        })
+    };
+    let (_, before) = call(&w.b, "memory_briefing", json!({})).await;
+    std::fs::write(&file, "pub const TOKEN_TTL_MINUTES: u32 = 300;\n")
+        .map_err(|e| e.to_string())?;
+    let (_, after) = call(&w.b, "memory_briefing", json!({})).await;
+    check(
+        in_note(&before) && !in_note(&after) && after["staleHidden"] == 1,
+        || format!("before {before}\nafter {after}"),
+    )
+}
+
+/// Nothing is pushed, so a session working alongside another hears about the
+/// other's writes on its next result: `changedSince`, cleared once it looks.
+/// Its own writes do not count.
 async fn memory_why_names_the_session_that_wrote_a_file(w: World) -> Result<(), String> {
     use crate::commands::memory_capture::test_support::Recording;
     let mut rec = Recording::open_turn(&w.project, "s-a", "claude-code", "Move auth to EdDSA");
@@ -618,6 +653,9 @@ fn probes() -> Vec<(&'static str, Milestone, Probe)> {
         ),
         ("memory_why_names_the_session_that_wrote_a_file", M4, |w| {
             Box::pin(memory_why_names_the_session_that_wrote_a_file(w))
+        }),
+        ("a_stale_cited_fact_is_not_handed_over", M4, |w| {
+            Box::pin(a_stale_cited_fact_is_not_handed_over(w))
         }),
     ]
 }

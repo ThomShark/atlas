@@ -186,6 +186,9 @@ pub(super) struct Briefing {
     pub synced_to: i64,
     /// Active durable entries left out because their evidence is stale.
     pub stale_hidden: usize,
+    /// The words of those entries: the handoff note must not carry them
+    /// either, or a stale memory reaches the agent unmarked by another door.
+    pub stale_contents: Vec<String>,
     /// What the evidence of the durable entries said (M3).
     pub checked: Checked,
 }
@@ -261,6 +264,7 @@ pub(super) fn read_briefing(
         index: rank_index(&fresh, now),
         synced_to,
         stale_hidden: stale.len(),
+        stale_contents: stale.iter().map(|e| e.content.clone()).collect(),
         checked,
     })
 }
