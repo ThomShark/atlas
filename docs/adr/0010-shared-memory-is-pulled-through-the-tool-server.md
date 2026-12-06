@@ -1,6 +1,6 @@
 # ADR-0010: Shared memory reaches an agent only through the memory tool server
 
-**Status:** Accepted (2026-09-21). Branch `feat/shared-memory-unification`, after spec #77's thirteen tickets landed. Amended by ADR-0020: an ACP agent gets the server through the stdio bridge whatever it advertises; only the in-process native agent gets it over HTTP. ADR-0019 is the bridge itself. Three tools were added after the table below: `memory_history`, `memory_why` and `memory_feedback`; `CONTEXT.md` lists the current set.
+**Status:** Accepted (2026-09-21). Branch `feat/shared-memory-unification`, after spec #77's thirteen tickets landed. Amended by ADR-0020: an ACP agent gets the server through the stdio bridge whatever it advertises; only the in-process native agent gets it over HTTP. ADR-0019 is the bridge itself. Three tools were added after the table below: `memory_history`, `memory_why` and `memory_feedback`; `CONTEXT.md` lists the current set. Amended 2026-12-06: `memory_changes` takes an optional `wait_seconds` (at most 30) and returns as soon as another session writes, and every other tool result carries `changedSince` when other sessions wrote after this session's last look (see "Waiting for another session" below).
 
 **For agents:** this supersedes the "Push" row of `docs/archive/shared-memory-system.md (deleted; last in git at 9459428b)` § "Outcome in one page" and rounds 2–3 decisions Q14, Q4 (reopened) and Q15 there. Nothing is prepended to a prompt any more. If a regression is traced to memory not reaching an agent, look at the tool server (`src-tauri/src/commands/memory_server/`) and its instructions, not at `agents_send`.
 
@@ -45,3 +45,14 @@ The runtime check #79 left open is answered: both agents in use advertise HTTP M
 - **The native agent's turn now depends on its MCP servers being up.** The bounded wait for host MCP servers before a turn (`EngineSessions::wait_for_mcp_servers`, 5 s) went from a nicety to the thing that makes the first prompt see memory.
 - The sharing toggle still gates everything: with it off, no server is offered, reads answer empty, writes are refused.
 - Nothing about the store, the kinds, capture, the extractor, promotion, imports or the Memory panel changes.
+
+## Waiting for another session (amendment, 2026-12-06)
+
+Pull-only has a cost the agent study measured: two sessions started together each read the briefing before the other had recorded anything, and nothing told either of them afterwards. The second session honoured the first's decisions in 4 of 10 runs.
+
+- Every tool result except the briefing and `memory_changes` carries `"changedSince": {"count", "note"}` when other sessions wrote or forgot after this session's last look. Counted up to 20.
+- `memory_changes` takes `wait_seconds` (0 to 30). When nothing is new it re-checks the record's indexed change query every 250 ms and returns as soon as another session writes, when the time is up, or when the session ends (its clock is dropped).
+- The instructions' point 3 says: if memory has nothing on something you were told is already decided, call `memory_changes` with a wait before concluding it is not recorded.
+
+With these, the same 10 runs succeeded in 9. It is still pull: an agent that never calls again is not reached. A push was not chosen because the stdio bridge does not forward server-initiated messages (ADR-0019) and the agents in use do not show them to their model. Polling costs one indexed query per waiting session every 250 ms; a per-scope notify is the alternative if that ever matters.
+

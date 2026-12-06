@@ -570,6 +570,68 @@ async fn a_stale_cited_fact_is_not_handed_over(w: World) -> Result<(), String> {
 /// Nothing is pushed, so a session working alongside another hears about the
 /// other's writes on its next result: `changedSince`, cleared once it looks.
 /// Its own writes do not count.
+async fn a_session_hears_that_memory_changed(w: World) -> Result<(), String> {
+    call(&w.a, "memory_briefing", json!({})).await;
+    call(
+        &w.a,
+        "memory_remember",
+        json!({"kind": "decision", "key": "own", "content": "Logs are JSON lines"}),
+    )
+    .await;
+    let (_, quiet) = call(&w.a, "memory_search", json!({"query": "logs"})).await;
+    call(
+        &w.b,
+        "memory_remember",
+        json!({"kind": "decision", "key": "sep", "content": "Exports separate fields with a pipe"}),
+    )
+    .await;
+    let (_, told) = call(&w.a, "memory_search", json!({"query": "logs"})).await;
+    let (_, changes) = call(&w.a, "memory_changes", json!({})).await;
+    let (_, after) = call(&w.a, "memory_search", json!({"query": "logs"})).await;
+    check(
+        quiet.get("changedSince").is_none()
+            && told["changedSince"]["count"] == 1
+            && contents(&changes, "entries")
+                .iter()
+                .any(|c| c.contains("pipe"))
+            && after.get("changedSince").is_none(),
+        || format!("quiet {quiet}\ntold {told}\nchanges {changes}\nafter {after}"),
+    )
+}
+
+/// A session that needs another's decision can wait for it: a waiting
+/// `memory_changes` returns as soon as the other session writes, well before
+/// its time is up; with nothing coming it returns empty when time is up.
+async fn a_session_can_wait_for_another_sessions_write(w: World) -> Result<(), String> {
+    call(&w.a, "memory_briefing", json!({})).await;
+    let started = std::time::Instant::now();
+    let ((_, waited), _) = tokio::join!(
+        call(&w.a, "memory_changes", json!({"wait_seconds": 20})),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            call(
+                &w.b,
+                "memory_remember",
+                json!({"kind": "decision", "key": "sep", "content": "Exports separate fields with a pipe"}),
+            )
+            .await
+        }
+    );
+    let took = started.elapsed();
+    let started = std::time::Instant::now();
+    let (_, quiet) = call(&w.a, "memory_changes", json!({"wait_seconds": 2})).await;
+    let idle = started.elapsed();
+    check(
+        contents(&waited, "entries")
+            .iter()
+            .any(|c| c.contains("pipe"))
+            && took < std::time::Duration::from_secs(10)
+            && quiet["entries"] == json!([])
+            && idle >= std::time::Duration::from_secs(2),
+        || format!("waited {waited} in {took:?}\nquiet {quiet} in {idle:?}"),
+    )
+}
+
 async fn memory_why_names_the_session_that_wrote_a_file(w: World) -> Result<(), String> {
     use crate::commands::memory_capture::test_support::Recording;
     let mut rec = Recording::open_turn(&w.project, "s-a", "claude-code", "Move auth to EdDSA");
@@ -656,6 +718,12 @@ fn probes() -> Vec<(&'static str, Milestone, Probe)> {
         }),
         ("a_stale_cited_fact_is_not_handed_over", M4, |w| {
             Box::pin(a_stale_cited_fact_is_not_handed_over(w))
+        }),
+        ("a_session_hears_that_memory_changed", M4, |w| {
+            Box::pin(a_session_hears_that_memory_changed(w))
+        }),
+        ("a_session_can_wait_for_another_sessions_write", M4, |w| {
+            Box::pin(a_session_can_wait_for_another_sessions_write(w))
         }),
     ]
 }

@@ -58,7 +58,10 @@ notes, the project's conventions, and the tail of the previous session.
 2. Before asking the user about project history, conventions or past choices, and before trying \
 an approach that may already have failed, call memory_search.
 3. When you resume after a pause or a long task, call memory_changes to see what other sessions \
-recorded since you last looked.
+recorded since you last looked. Another session may be recording right now: if memory has \
+nothing on something you were told is already decided, call memory_changes with wait_seconds \
+(up to 30) before you conclude it is not recorded. A result carrying \"changedSince\" means other sessions wrote after \
+your last look.
 4. When the user states a preference or corrects you, remember it as a preference, with the rule \
 to follow next time. When you decide something, learn a durable fact, hit a dead end, or work \
 out how the system fits together, call memory_remember. Save what a later session needs: decisions and why, \
@@ -233,8 +236,14 @@ pub(super) fn tools() -> Vec<Tool> {
             "What other sessions recorded since this session last looked (its briefing or its last \
              call here): new or edited entries of every kind, newest first. Call it when resuming \
              after a pause or a long task. Empty when nothing changed. When the result says \
-             \"more\": true, call it again for the next page.",
-            json!({ "type": "object", "properties": {} }),
+             \"more\": true, call it again for the next page. With `wait_seconds`, a call that \
+             finds nothing new waits up to that long (at most 30) and returns as soon as another \
+             session records something: use it when another session may be recording what you \
+             need right now.",
+            json!({ "type": "object", "properties": {
+                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": CHANGES_MAX_WAIT_SECS,
+                    "description": "Wait this long for another session's write when nothing is new." }
+            } }),
         ),
         tool(
             "memory_search",
@@ -413,6 +422,15 @@ struct IdArgs {
 }
 
 #[derive(Deserialize)]
+struct ChangesArgs {
+    #[serde(default)]
+    wait_seconds: Option<u64>,
+}
+
+/// The longest a `memory_changes` call waits for another session's write.
+const CHANGES_MAX_WAIT_SECS: u64 = 30;
+
+#[derive(Deserialize)]
 struct WhyArgs {
     #[serde(default)]
     path: Option<String>,
@@ -452,6 +470,61 @@ fn args<T: for<'de> Deserialize<'de>>(
 }
 
 // ── Results ──────────────────────────────────────────────────────────────────
+
+/// How many memories other sessions wrote or forgot in `cwd`'s record since
+/// `since`, counted up to [`PENDING_COUNT_MAX`].
+fn pending_changes(cwd: &str, since: i64, own_session: &str) -> usize {
+    let Ok(store) = shared_memory::store_for(cwd) else {
+        return 0;
+    };
+    let mut n = store
+        .forgotten_since(since, own_session)
+        .map_or(0, |f| f.len());
+    for kind in EntryKind::ALL {
+        if n >= PENDING_COUNT_MAX {
+            break;
+        }
+        n += store
+            .changed_since(kind, since, own_session, PENDING_COUNT_MAX - n)
+            .map_or(0, |e| e.len());
+    }
+    n.min(PENDING_COUNT_MAX)
+}
+
+/// The most changes [`pending_changes`] counts: the hint says "there is
+/// something", `memory_changes` says what.
+const PENDING_COUNT_MAX: usize = 20;
+
+/// `result` with `"changedSince"` added to its JSON object when `pending` is
+/// not zero. Errors and non-object results pass through unchanged.
+fn with_changed_since(result: CallToolResult, pending: usize) -> CallToolResult {
+    if pending == 0 || result.is_error.unwrap_or(false) {
+        return result;
+    }
+    let Some(text) = result
+        .content
+        .iter()
+        .find_map(|c| c.as_text().map(|t| t.text.clone()))
+    else {
+        return result;
+    };
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&text) else {
+        return result;
+    };
+    let count = if pending >= PENDING_COUNT_MAX {
+        format!("{PENDING_COUNT_MAX} or more")
+    } else {
+        pending.to_string()
+    };
+    map.insert(
+        "changedSince".into(),
+        json!({
+            "count": pending,
+            "note": format!("Other sessions recorded {count} change(s) since you last looked; call memory_changes."),
+        }),
+    );
+    ok_json(Value::Object(map))
+}
 
 fn ok_json(value: Value) -> CallToolResult {
     CallToolResult::success(vec![Content::text(value.to_string())])
@@ -801,6 +874,27 @@ impl MemoryTools {
 
     async fn dispatch(&self, grant: Grant, request: CallToolRequestParams) -> CallToolResult {
         let name = request.name.to_string();
+        let session = grant.session_id.clone();
+        let cwd = grant.cwd.clone();
+        let result = self.dispatch_tool(grant, request).await;
+        // The briefing and the changes call are how a session looks; every
+        // other result says when there is something new to look at, because
+        // nothing is pushed and a session working alongside another would
+        // otherwise not know.
+        if matches!(name.as_str(), "memory_briefing" | "memory_changes") {
+            return result;
+        }
+        let Some(since) = self.clocks.last_look(&session) else {
+            return result;
+        };
+        let pending = run_blocking(move || pending_changes(&cwd, since, &session))
+            .await
+            .unwrap_or(0);
+        with_changed_since(result, pending)
+    }
+
+    async fn dispatch_tool(&self, grant: Grant, request: CallToolRequestParams) -> CallToolResult {
+        let name = request.name.to_string();
         // Recorded BEFORE the sharing gate, and before dispatch. Reaching for
         // memory is what counts as reading it: an agent that called a read
         // tool and got the switched-off note, or an error, still looked. The
@@ -815,7 +909,14 @@ impl MemoryTools {
         }
         match name.as_str() {
             "memory_briefing" => self.briefing(grant).await,
-            "memory_changes" => self.changes(grant).await,
+            "memory_changes" => {
+                let wait = match args::<ChangesArgs>(&request) {
+                    Ok(a) => a.wait_seconds.unwrap_or(0).min(CHANGES_MAX_WAIT_SECS),
+                    Err(refused) => return refused,
+                };
+                self.changes(grant, wait).await
+            }
+
             "memory_search" => self.search(grant, request).await,
             "memory_forget" => self.forget(grant, request).await,
             "memory_why" => {
@@ -907,9 +1008,29 @@ impl MemoryTools {
     }
 
     /// `memory_changes`: what other sessions wrote since this one last looked.
-    async fn changes(&self, grant: Grant) -> CallToolResult {
-        let since = self.clocks.last_look(&grant.session_id).unwrap_or(0);
+    async fn changes(&self, grant: Grant, wait_secs: u64) -> CallToolResult {
+        let looked = self.clocks.last_look(&grant.session_id);
+        let since = looked.unwrap_or(0);
+        // Waiting: poll the record's indexed change query until another
+        // session writes or the time is up. Nothing is pushed to an agent,
+        // so this is how one that needs another's decision can wait for it.
+        // A session that ends meanwhile loses its clock: stop then too.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+        while wait_secs > 0 && std::time::Instant::now() < deadline {
+            if looked.is_some() && self.clocks.last_look(&grant.session_id).is_none() {
+                break;
+            }
+            let (cwd, own) = (grant.cwd.clone(), grant.session_id.clone());
+            let pending = run_blocking(move || pending_changes(&cwd, since, &own))
+                .await
+                .unwrap_or(0);
+            if pending > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
         let (cwd, own) = (grant.cwd.clone(), grant.session_id.clone());
+
         let read = run_blocking(move || {
             let store = shared_memory::store_for(&cwd)?;
             let changes =

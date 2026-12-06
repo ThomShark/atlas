@@ -2367,3 +2367,47 @@ async fn search_finds_an_unconfirmed_candidate_and_marks_it() {
     assert!(candidate < 5, "among the first five: {found}");
     assert_eq!(entries[candidate]["candidate"], true, "{found}");
 }
+
+/// A waiting `memory_changes` stops when its session ends (the lifecycle
+/// drops the session's clock), instead of holding the request to the end of
+/// its wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_changes_call_ends_with_its_session() {
+    let project = temp_project("wait-ends");
+    let memory = ticking_memory();
+    let tokens = Arc::new(SessionTokens::default());
+    let clocks = Arc::new(SessionClocks::default());
+    let server = ToolServer::start(
+        tokens.clone(),
+        &[tenant(MemoryTools::new(
+            memory,
+            always_on(),
+            clocks.clone(),
+            Arc::new(SessionReads::default()),
+            Sources::default(),
+        ))],
+    )
+    .await
+    .unwrap();
+    let client = connect(
+        &server.url_at(MCP_PATH),
+        &tokens.mint("s1", "codex", &project),
+    )
+    .await
+    .unwrap();
+    call(&client, "memory_briefing", json!({})).await;
+    let started = std::time::Instant::now();
+    let ((_, waited), ()) = tokio::join!(
+        call(&client, "memory_changes", json!({"wait_seconds": 25})),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            clocks.forget("s1");
+        }
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the wait ended with the session, after {:?}",
+        started.elapsed()
+    );
+    assert_eq!(waited["entries"], json!([]), "{waited}");
+}
