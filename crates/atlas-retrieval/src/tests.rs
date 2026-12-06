@@ -103,3 +103,18 @@ fn fusion_adds_legs_priors_boost_only_present_ids_and_ties_break_by_id() {
         vec!["p", "q"]
     );
 }
+
+#[test]
+fn a_ranked_prior_gives_tied_ids_the_same_bonus() {
+    let mut f = Fusion::new();
+    f.leg("bm25", 1.0, ["a", "b", "c"]);
+    f.prior_ranked("trust", 0.5, [("a", 1), ("b", 1), ("c", 1), ("z", 1)]);
+    let out = f.finish();
+    let ids: Vec<&str> = out.iter().map(|h| h.id).collect();
+    assert_eq!(
+        ids,
+        vec!["a", "b", "c"],
+        "equal bonuses leave the leg's order alone"
+    );
+    assert!(!ids.contains(&"z"));
+}
