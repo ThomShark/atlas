@@ -613,23 +613,66 @@ pub(super) fn capped_handoff(note: &atlas_memory::handoff::HandoffNote, cap: usi
             *plan = plan.chars().take(1000).collect::<String>() + "…";
         }
     }
-    loop {
-        let value = serde_json::to_value(&note).unwrap_or(Value::Null);
-        if value.to_string().len() <= cap {
-            return value;
-        }
-        let cut = note.files.pop().is_some()
-            || note.failed_tools.pop().is_some()
-            || note.facts.pop().is_some()
-            || note.architecture.pop().is_some()
-            || note.commits.pop().is_some()
-            || note.failures.pop().is_some()
-            || note.decisions.pop().is_some()
-            || note.open_items.pop().is_some();
-        if !cut {
-            return value;
+    // Items are dropped from the end of each list, lists in a fixed order
+    // (files first, open items last), until the note fits. Every drop makes
+    // it shorter, so the result is fixed by one number, how many items go:
+    // find the fewest that fit by bisection, not by re-serialising after
+    // each drop (quadratic for a session that logged thousands of facts).
+    let total = handoff_items(&note);
+    let fits = |drop: usize| {
+        let mut n = note.clone();
+        drop_handoff_items(&mut n, drop);
+        let value = serde_json::to_value(&n).unwrap_or(Value::Null);
+        (value.to_string().len() <= cap, value)
+    };
+    let (ok, value) = fits(0);
+    if ok {
+        return value;
+    }
+    let (mut lo, mut hi) = (0, total); // `lo` does not fit, `hi` does
+    let (all_dropped_fits, all_dropped) = fits(hi);
+    if !all_dropped_fits {
+        return all_dropped;
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid).0 {
+            hi = mid;
+        } else {
+            lo = mid;
         }
     }
+    fits(hi).1
+}
+
+/// How many items [`drop_handoff_items`] can drop from `note`.
+fn handoff_items(note: &atlas_memory::handoff::HandoffNote) -> usize {
+    note.files.len()
+        + note.failed_tools.len()
+        + note.facts.len()
+        + note.architecture.len()
+        + note.commits.len()
+        + note.failures.len()
+        + note.decisions.len()
+        + note.open_items.len()
+}
+
+/// Drop `n` items from the ends of `note`'s lists, emptying them in the
+/// order [`capped_handoff`] cuts them.
+fn drop_handoff_items(note: &mut atlas_memory::handoff::HandoffNote, mut n: usize) {
+    fn cut<T>(list: &mut Vec<T>, n: &mut usize) {
+        let k = (*n).min(list.len());
+        list.truncate(list.len() - k);
+        *n -= k;
+    }
+    cut(&mut note.files, &mut n);
+    cut(&mut note.failed_tools, &mut n);
+    cut(&mut note.facts, &mut n);
+    cut(&mut note.architecture, &mut n);
+    cut(&mut note.commits, &mut n);
+    cut(&mut note.failures, &mut n);
+    cut(&mut note.decisions, &mut n);
+    cut(&mut note.open_items, &mut n);
 }
 
 /// `result`'s JSON object with the index's `documents` added.

@@ -2220,3 +2220,89 @@ fn memory_search_takes_an_output_budget_like_the_code_tools() {
     assert!(budget["description"].as_str().unwrap().contains("4096"));
     assert_eq!(search["inputSchema"]["required"], json!(["query"]));
 }
+
+/// The bisecting cut gives exactly what cutting one item at a time gave
+/// (the implementation before it, kept here as the oracle).
+#[test]
+fn the_handoff_cut_matches_cutting_one_item_at_a_time() {
+    use atlas_memory::handoff::{CommitFact, FailedTool, HandoffNote};
+    fn one_at_a_time(note: &HandoffNote, cap: usize) -> Value {
+        let mut note = note.clone();
+        if let Some(plan) = &mut note.plan {
+            if plan.chars().count() > 1000 {
+                *plan = plan.chars().take(1000).collect::<String>() + "…";
+            }
+        }
+        loop {
+            let value = serde_json::to_value(&note).unwrap_or(Value::Null);
+            if value.to_string().len() <= cap {
+                return value;
+            }
+            let cut = note.files.pop().is_some()
+                || note.failed_tools.pop().is_some()
+                || note.facts.pop().is_some()
+                || note.architecture.pop().is_some()
+                || note.commits.pop().is_some()
+                || note.failures.pop().is_some()
+                || note.decisions.pop().is_some()
+                || note.open_items.pop().is_some();
+            if !cut {
+                return value;
+            }
+        }
+    }
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+        fn list(&mut self, max: u64) -> Vec<String> {
+            let n = self.below(max + 1);
+            (0..n)
+                .map(|i| format!("item {i} {}", "lorem ipsum ".repeat(self.below(6) as usize)))
+                .collect()
+        }
+    }
+    let mut r = Rng(0x5eed);
+    for case in 0..300 {
+        let plan_len = r.below(1500) as usize;
+        let has_plan = r.below(3) == 0;
+        let (n_failed, n_commits) = (r.below(8), r.below(5));
+        let note = HandoffNote {
+            session: format!("s-{case}"),
+            agent: "codex".into(),
+            plan: has_plan.then(|| "p".repeat(plan_len)),
+            files: r.list(60),
+            facts: r.list(40),
+            architecture: r.list(10),
+            failures: r.list(10),
+            decisions: r.list(30),
+            open_items: r.list(10),
+            failed_tools: (0..n_failed)
+                .map(|i| FailedTool {
+                    tool: "Bash".into(),
+                    detail: format!("cmd {i}"),
+                    error: None,
+                    count: 1,
+                })
+                .collect(),
+            commits: (0..n_commits)
+                .map(|i| CommitFact {
+                    sha: format!("{i:012}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        for cap in [0, 200, 1024, 4096, 100_000] {
+            assert_eq!(
+                super::tools::capped_handoff(&note, cap),
+                one_at_a_time(&note, cap),
+                "case {case}, cap {cap}"
+            );
+        }
+    }
+}
