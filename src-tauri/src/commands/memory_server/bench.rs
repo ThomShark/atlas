@@ -535,6 +535,154 @@ async fn the_handoff_note_carries_the_last_sessions_decisions(w: World) -> Resul
     )
 }
 
+/// A fact whose citation no longer holds leaves the handoff note as it
+/// leaves the index: the stale arm of the agent study found it reaching the
+/// next agent, unmarked, through the note.
+async fn a_stale_cited_fact_is_not_handed_over(w: World) -> Result<(), String> {
+    let file = std::path::Path::new(&w.project).join("src").join("ttl.rs");
+    std::fs::create_dir_all(file.parent().expect("a parent")).map_err(|e| e.to_string())?;
+    std::fs::write(&file, "pub const TOKEN_TTL_MINUTES: u32 = 15;\n").map_err(|e| e.to_string())?;
+    w.memory.session_started("s-a", "claude-code", &w.project);
+    call(
+        &w.a,
+        "memory_remember",
+        json!({"kind": "fact", "content": "Access tokens live 15 minutes",
+               "evidence": [{"path": "src/ttl.rs", "lines": "1-1"}]}),
+    )
+    .await;
+    w.memory.session_ended("s-a");
+    let in_note = |b: &Value| {
+        b["handoff"]["facts"].as_array().is_some_and(|f| {
+            f.iter()
+                .any(|x| x.as_str().is_some_and(|s| s.contains("15 minutes")))
+        })
+    };
+    let (_, before) = call(&w.b, "memory_briefing", json!({})).await;
+    std::fs::write(&file, "pub const TOKEN_TTL_MINUTES: u32 = 300;\n")
+        .map_err(|e| e.to_string())?;
+    let (_, after) = call(&w.b, "memory_briefing", json!({})).await;
+    check(
+        in_note(&before) && !in_note(&after) && after["staleHidden"] == 1,
+        || format!("before {before}\nafter {after}"),
+    )
+}
+
+/// Nothing is pushed, so a session working alongside another hears about the
+/// other's writes on its next result: `changedSince`, cleared once it looks.
+/// Its own writes do not count.
+async fn a_session_hears_that_memory_changed(w: World) -> Result<(), String> {
+    call(&w.a, "memory_briefing", json!({})).await;
+    call(
+        &w.a,
+        "memory_remember",
+        json!({"kind": "decision", "key": "own", "content": "Logs are JSON lines"}),
+    )
+    .await;
+    let (_, quiet) = call(&w.a, "memory_search", json!({"query": "logs"})).await;
+    call(
+        &w.b,
+        "memory_remember",
+        json!({"kind": "decision", "key": "sep", "content": "Exports separate fields with a pipe"}),
+    )
+    .await;
+    let (_, told) = call(&w.a, "memory_search", json!({"query": "logs"})).await;
+    let (_, changes) = call(&w.a, "memory_changes", json!({})).await;
+    let (_, after) = call(&w.a, "memory_search", json!({"query": "logs"})).await;
+    check(
+        quiet.get("changedSince").is_none()
+            && told["changedSince"]["count"] == 1
+            && contents(&changes, "entries")
+                .iter()
+                .any(|c| c.contains("pipe"))
+            && after.get("changedSince").is_none(),
+        || format!("quiet {quiet}\ntold {told}\nchanges {changes}\nafter {after}"),
+    )
+}
+
+/// A session that needs another's decision can wait for it: a waiting
+/// `memory_changes` returns as soon as the other session writes, well before
+/// its time is up; with nothing coming it returns empty when time is up.
+async fn a_session_can_wait_for_another_sessions_write(w: World) -> Result<(), String> {
+    call(&w.a, "memory_briefing", json!({})).await;
+    let started = std::time::Instant::now();
+    let ((_, waited), _) = tokio::join!(
+        call(&w.a, "memory_changes", json!({"wait_seconds": 20})),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            call(
+                &w.b,
+                "memory_remember",
+                json!({"kind": "decision", "key": "sep", "content": "Exports separate fields with a pipe"}),
+            )
+            .await
+        }
+    );
+    let took = started.elapsed();
+    let started = std::time::Instant::now();
+    let (_, quiet) = call(&w.a, "memory_changes", json!({"wait_seconds": 2})).await;
+    let idle = started.elapsed();
+    check(
+        contents(&waited, "entries")
+            .iter()
+            .any(|c| c.contains("pipe"))
+            && took < std::time::Duration::from_secs(10)
+            && quiet["entries"] == json!([])
+            && idle >= std::time::Duration::from_secs(2),
+        || format!("waited {waited} in {took:?}\nquiet {quiet} in {idle:?}"),
+    )
+}
+
+/// Two agents record opposite rules under one key. The second replaces the
+/// first after reading it; the first rule is kept, both are flagged as
+/// conflicting, and the second agent is told.
+async fn a_displaced_rule_is_kept_and_flagged(w: World) -> Result<(), String> {
+    let (_, first) = call(
+        &w.a,
+        "memory_remember",
+        json!({"kind": "decision", "key": "seq-type",
+               "content": "Helpers return a list, never a tuple"}),
+    )
+    .await;
+    let (_, second) = call(
+        &w.b,
+        "memory_remember",
+        json!({"kind": "decision", "key": "seq-type",
+               "content": "Helpers return a tuple, never a list",
+               "expected_revision": first["entry"]["revision"]}),
+    )
+    .await;
+    // The session that displaced the rule cannot dismiss it: the user decides.
+    let kept = second["displaced"]["id"].clone();
+    let (wrong_refused, _) = call(
+        &w.b,
+        "memory_feedback",
+        json!({"id": kept, "verdict": "wrong"}),
+    )
+    .await;
+    let (forget_refused, _) = call(&w.b, "memory_forget", json!({"id": kept})).await;
+    if !(wrong_refused && forget_refused) {
+        return Err("the displacing session dismissed the rule it displaced".into());
+    }
+    let (_, found) = call(
+        &w.a,
+        "memory_search",
+        json!({"query": "helpers tuple list"}),
+    )
+    .await;
+    let entries = found["entries"].as_array().cloned().unwrap_or_default();
+    let flagged = |text: &str| {
+        entries.iter().any(|e| {
+            e["content"] == text && e["conflicts"].as_array().is_some_and(|c| !c.is_empty())
+        })
+    };
+    check(
+        second["displaced"]["id"].is_i64()
+            && flagged("Helpers return a list, never a tuple")
+            && flagged("Helpers return a tuple, never a list"),
+        || format!("second {second}\nfound {found}"),
+    )
+}
+
 async fn memory_why_names_the_session_that_wrote_a_file(w: World) -> Result<(), String> {
     use crate::commands::memory_capture::test_support::Recording;
     let mut rec = Recording::open_turn(&w.project, "s-a", "claude-code", "Move auth to EdDSA");
@@ -618,6 +766,18 @@ fn probes() -> Vec<(&'static str, Milestone, Probe)> {
         ),
         ("memory_why_names_the_session_that_wrote_a_file", M4, |w| {
             Box::pin(memory_why_names_the_session_that_wrote_a_file(w))
+        }),
+        ("a_stale_cited_fact_is_not_handed_over", M4, |w| {
+            Box::pin(a_stale_cited_fact_is_not_handed_over(w))
+        }),
+        ("a_session_hears_that_memory_changed", M4, |w| {
+            Box::pin(a_session_hears_that_memory_changed(w))
+        }),
+        ("a_session_can_wait_for_another_sessions_write", M4, |w| {
+            Box::pin(a_session_can_wait_for_another_sessions_write(w))
+        }),
+        ("a_displaced_rule_is_kept_and_flagged", M4, |w| {
+            Box::pin(a_displaced_rule_is_kept_and_flagged(w))
         }),
     ]
 }

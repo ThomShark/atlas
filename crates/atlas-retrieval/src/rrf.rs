@@ -59,6 +59,22 @@ impl<Id: Eq + Hash + Clone + Ord> Fusion<Id> {
         }
     }
 
+    /// [`prior`](Self::prior) with each id's 1-based rank given, so ids
+    /// that tie share a rank and get the same bonus. Ids no leg found are
+    /// ignored, as in `prior`.
+    pub fn prior_ranked(
+        &mut self,
+        _name: &'static str,
+        weight: f64,
+        ranked: impl IntoIterator<Item = (Id, usize)>,
+    ) {
+        for (id, rank) in ranked {
+            if let Some(e) = self.scores.get_mut(&id) {
+                e.0 += weight / (K + rank.max(1) as f64);
+            }
+        }
+    }
+
     pub fn finish(self) -> Vec<Fused<Id>> {
         let mut out: Vec<Fused<Id>> = self
             .scores

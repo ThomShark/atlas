@@ -165,6 +165,9 @@ pub fn build_handoff(
     ended_at: i64,
 ) -> Result<HandoffNote> {
     let events = store.events_of_session(session)?;
+    // One set per list: a session that logged thousands of facts made a
+    // linear `contains` per push quadratic.
+    let mut seen: [std::collections::HashSet<String>; 4] = Default::default();
     let mut note = HandoffNote {
         session: session.into(),
         agent: agent.into(),
@@ -189,10 +192,12 @@ pub fn build_handoff(
                     note.plan = Some(t);
                 }
             }
-            EventKind::Decision => push_unique(&mut note.decisions, text(e, "text")),
-            EventKind::Failure => push_unique(&mut note.failures, text(e, "text")),
-            EventKind::Fact => push_unique(&mut note.facts, text(e, "text")),
-            EventKind::Architecture => push_unique(&mut note.architecture, text(e, "text")),
+            EventKind::Decision => push_unique(&mut note.decisions, &mut seen[0], text(e, "text")),
+            EventKind::Failure => push_unique(&mut note.failures, &mut seen[1], text(e, "text")),
+            EventKind::Fact => push_unique(&mut note.facts, &mut seen[2], text(e, "text")),
+            EventKind::Architecture => {
+                push_unique(&mut note.architecture, &mut seen[3], text(e, "text"));
+            }
             EventKind::FileChanged => {
                 let p = e
                     .payload
@@ -249,8 +254,8 @@ fn open_items(plan: &str) -> Vec<String> {
         .collect()
 }
 
-fn push_unique(list: &mut Vec<String>, item: String) {
-    if !item.is_empty() && !list.contains(&item) {
+fn push_unique(list: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, item: String) {
+    if !item.is_empty() && seen.insert(item.clone()) {
         list.push(item);
     }
 }

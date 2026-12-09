@@ -35,6 +35,8 @@ interface FakeSession {
   cwd: string;
   pluginId: string;
   messages: SessionMessage[];
+  /** The title the agent last gave it (`sendTitle`). */
+  title?: string;
   /** Children this session delegated to, keyed by launch in the real wire and
    *  held as a list here because that is the shape the snapshot carries. */
   subagents?: Subagent[];
@@ -80,6 +82,21 @@ export interface NewSessionInfo {
 let sessionSeeder: ((info: NewSessionInfo) => SessionMessage[] | null) | null = null;
 export function setSessionSeeder(seeder: typeof sessionSeeder): void {
   sessionSeeder = seeder;
+}
+
+/**
+ * For a scenario whose `setup` plays its turns live: the first chat opens on
+ * a stored session with nothing said in it yet, and any later one is an
+ * ordinary new session. Without a seed the first chat has no session until
+ * its user writes, and scripted turns have nowhere to play.
+ */
+export function seedEmptySession(): void {
+  let opened = false;
+  setSessionSeeder(() => {
+    if (opened) return null;
+    opened = true;
+    return [];
+  });
 }
 
 /**
@@ -156,6 +173,7 @@ export async function emitForLatest(
 export function sendTitle(sessionId: string, title: string): Promise<void> {
   const s = latest(sessionId);
   if (!s) return Promise.resolve();
+  s.title = title;
   return sendDelta({ kind: "title_updated", ...at(s), title });
 }
 
@@ -173,6 +191,59 @@ export function adoptSession(
 ): void {
   if (sessions.has(key.session_id)) return;
   sessions.set(key.session_id, { key, cwd, pluginId, messages });
+}
+
+/** The stored session a seeded scenario opens on (`boot-session.ts`). */
+export const SEED_THREAD_ID = "mock-seed-thread";
+
+/** Whether this scenario opens on a conversation: it gave a transcript
+ *  (`setSeedTranscript`) or a per-session seeder (`setSessionSeeder`). */
+export function hasSeed(): boolean {
+  return sessionSeeder !== null || seedTranscript.length > 0;
+}
+
+/** The seed session made ready for `threads_resume`, which carries a thread
+ *  id and nothing else. */
+let preparedSeed: SessionKey | null = null;
+
+/**
+ * Make the seed a stored session, for a chat tab of agent `pluginId` in `cwd`
+ * to open (`boot-session.ts`). Answers its session id, or null when this
+ * scenario has no session for that tab: a per-session seeder decides by
+ * agent, and its "no" (null) must not leave a session bound to the tab. An
+ * empty transcript is a yes: a stored session with nothing said in it yet,
+ * for a scenario whose `setup` plays the turns.
+ *
+ * The seed used to be played into whatever session the first chat tab started
+ * on mount. A tab no longer starts a session until its user writes
+ * (`use-agent-bind.ts`), and in the app a conversation that is on screen
+ * without anyone typing is always a stored one, reopened. So that is what a
+ * seeded scenario is now: a session the agent stored, transcript included
+ * (`adoptSession`), opened in the first tab.
+ */
+export function prepareSeed(opener: { pluginId: string; cwd: string }): string | null {
+  const key = { agent_id: `agent-${opener.pluginId}`, session_id: `sess-${++seq}` };
+  const seed = sessionSeeder
+    ? sessionSeeder({ sessionId: key.session_id, ...opener })
+    : seedTranscript;
+  if (!seed) return null;
+  adoptSession(key, opener.pluginId, opener.cwd, seed);
+  preparedSeed = key;
+  return key.session_id;
+}
+
+/** `threads_resume` for the seed: the agent has the session `prepareSeed`
+ *  stored, and answers with it. */
+export function resumeSeed(): { key: SessionKey; resumedWithoutHistory: boolean } {
+  if (!preparedSeed) throw new Error("no seed session was prepared");
+  return { key: preparedSeed, resumedWithoutHistory: false };
+}
+
+/** Say a session's title again, once a tab holds it: a seeder titles its
+ *  session as it makes it, before any tab is listening for that session. */
+export function resendTitle(sessionId: string): Promise<void> {
+  const title = sessions.get(sessionId)?.title;
+  return title ? sendTitle(sessionId, title) : Promise.resolve();
 }
 
 function sessionOrThrow(key: SessionKey): FakeSession {
@@ -766,13 +837,143 @@ export function requestPermissionLongTitle(): Promise<void> {
   });
 }
 
+/** One request shape per call, cycling, for walking the permission card
+ *  through every way agents describe a call (`__atlasMock.actions.
+ *  requestPermissionNext`). Each logs its name; answer or Esc, then call
+ *  again for the next. */
+const PERMISSION_SHAPES: {
+  name: string;
+  title: string;
+  kind: string;
+  rawInput: unknown;
+  toolName?: string;
+}[] = [
+  {
+    name: "Claude Bash: prose title, command + description in the input",
+    title: "Check merge status of native-agent-model-catalogue and 0.3.1's unique commits",
+    kind: "execute",
+    rawInput: {
+      command: [
+        'echo "=== branches containing the unique commit ==="',
+        "git branch -r --contains 8f34cf30",
+        'echo; echo "=== 0.3.1\'s 3 unique commits - where else do they appear? ==="',
+        "for c in a97ce8cb 5c309391 4c9c32e1; do",
+        '  echo "-- $c --"',
+        "  git branch -r --contains $c",
+        "done",
+        'git log --all --oneline --grep="GLM\'s null arrays"',
+      ].join("\n"),
+      description: "Check merge status of native-agent-model-catalogue and 0.3.1's unique commits",
+    },
+  },
+  {
+    name: "Claude adapter: backticked command as the title",
+    title: "`git status --short`",
+    kind: "execute",
+    rawInput: { command: "git status --short" },
+  },
+  {
+    name: "Native agent: command as the title, no input",
+    title: "bun run test src/features/chat",
+    kind: "execute",
+    rawInput: undefined,
+  },
+  {
+    name: "A command that reads one file",
+    title: "Read the summary module",
+    kind: "execute",
+    rawInput: { command: "sed -n '1,120p' src/features/chat/lib/permission-summary.ts" },
+  },
+  {
+    name: "A command that searches",
+    title: "Find the relabel helper",
+    kind: "execute",
+    rawInput: { command: 'rg -n "relabelAgentBrand" src 2>/dev/null' },
+  },
+  {
+    name: "Edit: short title, path and strings as fields",
+    title: "Edit permission-modal.tsx",
+    kind: "edit",
+    rawInput: {
+      file_path: "src/features/chat/components/permission-modal.tsx",
+      old_string: 'const AGENT_BRANDS = ["Claude Code", "Codex", "Claude"];',
+      new_string: "const AGENT_BRANDS = /\\b(?:Claude Code|Codex|Claude)\\b/g;",
+      replace_all: false,
+    },
+  },
+  {
+    name: "Write: a long file body (capped field)",
+    title: "Write notes.md",
+    kind: "edit",
+    rawInput: {
+      file_path: "docs/notes.md",
+      content: Array.from({ length: 300 }, (_, i) => `- note ${i}: lorem ipsum dolor`).join("\n"),
+    },
+  },
+  {
+    name: "Fetch: URL and prompt",
+    title: "Fetch https://agentclientprotocol.com/protocol/tool-calls",
+    kind: "fetch",
+    rawInput: {
+      url: "https://agentclientprotocol.com/protocol/tool-calls",
+      prompt: "What does a permission request carry?",
+    },
+  },
+  {
+    name: "Third-party MCP tool, no title, nested input",
+    title: "",
+    kind: "other",
+    toolName: "mcp__linear__save_issue",
+    rawInput: {
+      team: "ATL",
+      title: "Permission card shows JSON",
+      labels: ["bug", "ui"],
+      estimate: 2,
+      parent: { id: "ATL-978", relation: "sub-issue" },
+    },
+  },
+  {
+    name: "Long prose title, no command",
+    title:
+      "Search the organisation's knowledge base for every decision about session identity, then summarise the three most recent ones with links",
+    kind: "search",
+    rawInput: { query: "session identity", limit: 3 },
+  },
+];
+
+let permissionShape = 0;
+
+export function requestPermissionNext(): Promise<void> {
+  const shape = PERMISSION_SHAPES[permissionShape % PERMISSION_SHAPES.length];
+  console.info(
+    `[mock-backend] permission ${(permissionShape % PERMISSION_SHAPES.length) + 1}/${PERMISSION_SHAPES.length}: ${shape.name}`,
+  );
+  permissionShape++;
+  const id = permId();
+  return raisePermission({
+    transcriptCall: tool.other(shape.toolName ?? shape.kind, {}, { id, status: "pending" }),
+    title: shape.title,
+    kind: shape.kind,
+    rawInput: shape.rawInput,
+    toolName: shape.toolName,
+    options: standardOptions("calls like this"),
+    result: (allowed) => (allowed ? "ok\n" : "Rejected by user."),
+    reply: (decision, option) =>
+      decision.kind === "cancelled"
+        ? null
+        : option && isAllowKind(option.kind)
+          ? "Done."
+          : "Understood — skipping it.",
+  });
+}
+
 /** ExitPlanMode's two-panel review (`__atlasMock.actions.requestPermissionPlan`). */
 export function requestPermissionPlan(): Promise<void> {
   const id = permId();
   return raisePermission({
     transcriptCall: tool.other("ExitPlanMode", { plan: PLAN_MARKDOWN }, { id, status: "pending" }),
     title: "Exit plan mode",
-    kind: "think",
+    kind: "switch_mode",
     rawInput: { plan: PLAN_MARKDOWN },
     options: exitPlanOptions(),
     result: (allowed) => (allowed ? "Plan approved." : "Plan rejected — staying in plan mode."),
@@ -1042,6 +1243,7 @@ export interface AgentResponses {
   agents_queue_clear: Unit;
   agents_queue_pause: Unit;
   agents_queue_drain: number | null;
+  agents_queue_resume: number | null;
   agents_queue_send_now: Unit;
   agents_set_hold: Unit;
 }
@@ -1189,6 +1391,8 @@ export const agentHandlers: TypedHandlers<AgentResponses> = {
     return null;
   },
   agents_queue_drain: ({ key }) => drainQueue(sessionOrThrow(key)),
+  // The fake never fails a turn, so its queue is never halted: resuming is a drain.
+  agents_queue_resume: ({ key }) => drainQueue(sessionOrThrow(key)),
   agents_queue_send_now: ({ key, itemId }) => {
     const s = sessionOrThrow(key);
     const q = queueOf(s.key.session_id);

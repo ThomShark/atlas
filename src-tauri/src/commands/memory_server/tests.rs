@@ -513,7 +513,7 @@ async fn an_unknown_or_revoked_token_is_refused() {
         .expect("a live token connects");
     let (err, _) = call(&client, "memory_list", json!({})).await;
     assert!(!err);
-    tokens.session_ended("s1");
+    tokens.session_ended("s1", "codex");
     assert_eq!(tokens.token_for("s1"), None);
     let refused = client
         .call_tool(CallToolRequestParams::new("memory_list").with_arguments(JsonObject::new()))
@@ -1349,9 +1349,14 @@ async fn a_bound_sessions_token_file_goes_when_the_session_ends() {
         file.exists(),
         "a bound session keeps its file while it runs"
     );
-    files.session_ended("s-other");
+    files.session_ended("claude-code", "s-other");
     assert!(file.exists());
-    files.session_ended("s-bound");
+    files.session_ended("other-agent", "s-bound");
+    assert!(
+        file.exists(),
+        "another agent's session by the same id is not it"
+    );
+    files.session_ended("claude-code", "s-bound");
     assert!(!file.exists(), "the file goes with the session");
 }
 
@@ -1396,7 +1401,7 @@ async fn an_http_agent_is_offered_the_server_with_a_token_that_binds_to_its_sess
     );
 
     // And the session's end revokes it.
-    host.tokens().session_ended("s1");
+    host.tokens().session_ended("s1", "claude-code");
     assert!(
         connect(&url, &token).await.is_err(),
         "a revoked token is refused"
@@ -2214,4 +2219,195 @@ fn memory_search_takes_an_output_budget_like_the_code_tools() {
     assert_eq!(budget["maximum"], 12000);
     assert!(budget["description"].as_str().unwrap().contains("4096"));
     assert_eq!(search["inputSchema"]["required"], json!(["query"]));
+}
+
+/// The bisecting cut gives exactly what cutting one item at a time gave
+/// (the implementation before it, kept here as the oracle).
+#[test]
+fn the_handoff_cut_matches_cutting_one_item_at_a_time() {
+    use atlas_memory::handoff::{CommitFact, FailedTool, HandoffNote};
+    fn one_at_a_time(note: &HandoffNote, cap: usize) -> Value {
+        let mut note = note.clone();
+        if let Some(plan) = &mut note.plan {
+            if plan.chars().count() > 1000 {
+                *plan = plan.chars().take(1000).collect::<String>() + "…";
+            }
+        }
+        loop {
+            let value = serde_json::to_value(&note).unwrap_or(Value::Null);
+            if value.to_string().len() <= cap {
+                return value;
+            }
+            let cut = note.files.pop().is_some()
+                || note.failed_tools.pop().is_some()
+                || note.facts.pop().is_some()
+                || note.architecture.pop().is_some()
+                || note.commits.pop().is_some()
+                || note.failures.pop().is_some()
+                || note.decisions.pop().is_some()
+                || note.open_items.pop().is_some();
+            if !cut {
+                return value;
+            }
+        }
+    }
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+        fn list(&mut self, max: u64) -> Vec<String> {
+            let n = self.below(max + 1);
+            (0..n)
+                .map(|i| format!("item {i} {}", "lorem ipsum ".repeat(self.below(6) as usize)))
+                .collect()
+        }
+    }
+    let mut r = Rng(0x5eed);
+    for case in 0..300 {
+        let plan_len = r.below(1500) as usize;
+        let has_plan = r.below(3) == 0;
+        let (n_failed, n_commits) = (r.below(8), r.below(5));
+        let note = HandoffNote {
+            session: format!("s-{case}"),
+            agent: "codex".into(),
+            plan: has_plan.then(|| "p".repeat(plan_len)),
+            files: r.list(60),
+            facts: r.list(40),
+            architecture: r.list(10),
+            failures: r.list(10),
+            decisions: r.list(30),
+            open_items: r.list(10),
+            failed_tools: (0..n_failed)
+                .map(|i| FailedTool {
+                    tool: "Bash".into(),
+                    detail: format!("cmd {i}"),
+                    error: None,
+                    count: 1,
+                })
+                .collect(),
+            commits: (0..n_commits)
+                .map(|i| CommitFact {
+                    sha: format!("{i:012}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        for cap in [0, 200, 1024, 4096, 100_000] {
+            assert_eq!(
+                super::tools::capped_handoff(&note, cap),
+                one_at_a_time(&note, cap),
+                "case {case}, cap {cap}"
+            );
+        }
+    }
+}
+
+/// An unconfirmed candidate that is the only real match is found by
+/// `memory_search`, marked as a candidate, among many confirmed memories that
+/// share a word with the query; a confirmed memory as relevant goes first.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_an_unconfirmed_candidate_and_marks_it() {
+    let project = temp_project("candidate-search");
+    let memory = ticking_memory();
+    let writer = crate::commands::shared_memory::Writer {
+        agent: "claude-code".into(),
+        session_id: "s-old".into(),
+    };
+    for i in 0..40 {
+        memory
+            .remember(
+                &project,
+                &writer,
+                EntryKind::Fact,
+                &format!("Deploys run nightly, batch {i}"),
+                &format!("batch-{i}"),
+                None,
+                &[],
+            )
+            .unwrap();
+    }
+    memory
+        .record_candidate(
+            &project,
+            &writer,
+            EntryKind::Fact,
+            "Deploys need the quartz421 approval token",
+        )
+        .unwrap();
+    let tokens = Arc::new(SessionTokens::default());
+    let server = serve(
+        memory.clone(),
+        tokens.clone(),
+        always_on(),
+        Sources::default(),
+    )
+    .await;
+    let client = connect(
+        &server.url_at(MCP_PATH),
+        &tokens.mint("s1", "codex", &project),
+    )
+    .await
+    .unwrap();
+    let (_, found) = call(
+        &client,
+        "memory_search",
+        json!({"query": "quartz421 approval token deploys"}),
+    )
+    .await;
+    let entries = found["entries"].as_array().cloned().unwrap_or_default();
+    let candidate = entries
+        .iter()
+        .position(|e| e["content"] == "Deploys need the quartz421 approval token")
+        .unwrap_or_else(|| panic!("the candidate is found: {found}"));
+    assert!(candidate < 5, "among the first five: {found}");
+    assert_eq!(entries[candidate]["candidate"], true, "{found}");
+}
+
+/// A waiting `memory_changes` stops when its session ends (the lifecycle
+/// drops the session's clock), instead of holding the request to the end of
+/// its wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_changes_call_ends_with_its_session() {
+    let project = temp_project("wait-ends");
+    let memory = ticking_memory();
+    let tokens = Arc::new(SessionTokens::default());
+    let clocks = Arc::new(SessionClocks::default());
+    let server = ToolServer::start(
+        tokens.clone(),
+        &[tenant(MemoryTools::new(
+            memory,
+            always_on(),
+            clocks.clone(),
+            Arc::new(SessionReads::default()),
+            Sources::default(),
+        ))],
+    )
+    .await
+    .unwrap();
+    let client = connect(
+        &server.url_at(MCP_PATH),
+        &tokens.mint("s1", "codex", &project),
+    )
+    .await
+    .unwrap();
+    call(&client, "memory_briefing", json!({})).await;
+    let started = std::time::Instant::now();
+    let ((_, waited), ()) = tokio::join!(
+        call(&client, "memory_changes", json!({"wait_seconds": 25})),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            clocks.forget("s1");
+        }
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the wait ended with the session, after {:?}",
+        started.elapsed()
+    );
+    assert_eq!(waited["entries"], json!([]), "{waited}");
 }

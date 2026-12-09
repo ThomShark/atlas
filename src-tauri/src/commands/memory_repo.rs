@@ -80,9 +80,20 @@ fn topic(kind: EntryKind) -> Option<(&'static str, &'static str, &'static str)> 
 /// The mirror's files for the memory in `store`, as `(file, text)`.
 pub fn render_mirror(store: &RecordStore) -> Result<Vec<(&'static str, String)>, String> {
     let e = |e: anyhow::Error| format!("{e:#}");
-    let files = FileResolver::new(store.root());
+    let files = FileResolver::with_worktrees(store.root(), store.scope_dirs());
     let mut entries: Vec<(Entry, Vec<atlas_memory::citation::Citation>)> = Vec::new();
+    // Memories in an open contradiction stay out until the user settles it,
+    // as stale ones do: the mirror holds what is believed true.
+    let in_conflict: std::collections::BTreeSet<i64> = store
+        .links(atlas_memory::record::LINK_CONTRADICTS)
+        .map_err(e)?
+        .into_iter()
+        .flat_map(|(a, b)| [a, b])
+        .collect();
     for entry in store.durable_active().map_err(e)? {
+        if in_conflict.contains(&entry.id) {
+            continue;
+        }
         let checked: Vec<(Validity, atlas_memory::citation::Citation)> = entry
             .citations()
             .iter()
@@ -878,5 +889,57 @@ mod tests {
         let lines = read_repo(repo.path()).unwrap();
         let texts: Vec<&str> = lines.iter().map(|(_, _, e)| e.text.as_str()).collect();
         assert_eq!(texts, ["kept line"]);
+    }
+
+    #[test]
+    fn a_memory_in_an_open_contradiction_stays_out_of_the_mirror() {
+        let p = scratch_project("mirror-conflict");
+        let home = tempfile::tempdir().unwrap();
+        let memory = SharedMemoryStore::new();
+        let w = writer("claude-code", "s-a");
+        memory
+            .remember(&p, &w, EntryKind::Decision, "Use Postgres", "", None, &[])
+            .unwrap();
+        let a = memory
+            .remember(
+                &p,
+                &w,
+                EntryKind::Decision,
+                "Return a list, never a tuple",
+                "",
+                None,
+                &[],
+            )
+            .unwrap()
+            .entry;
+        let b = memory
+            .remember(
+                &p,
+                &w,
+                EntryKind::Decision,
+                "Return a tuple, never a list",
+                "",
+                None,
+                &[],
+            )
+            .unwrap()
+            .entry;
+        let store = crate::commands::shared_memory::store_for(&p).unwrap();
+        store
+            .link(
+                a.id,
+                b.id,
+                atlas_memory::record::LINK_CONTRADICTS,
+                5,
+                "atlas",
+            )
+            .unwrap();
+        assert!(refresh_mirror(home.path(), &store).unwrap());
+        let decisions =
+            std::fs::read_to_string(mirror_dir(home.path(), store.root()).join("decisions.md"))
+                .unwrap();
+        assert!(decisions.contains("Use Postgres"));
+        assert!(!decisions.contains("tuple"), "{decisions}");
+        let _ = std::fs::remove_dir_all(&p);
     }
 }

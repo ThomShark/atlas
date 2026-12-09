@@ -57,6 +57,16 @@ fn should_warn_about_system_bwrap(permission_profile: &PermissionProfile) -> boo
 }
 
 fn system_bwrap_warning_for_path(system_bwrap_path: Option<&Path>) -> Option<String> {
+    system_bwrap_warning_for_path_within(system_bwrap_path, SYSTEM_BWRAP_PROBE_TIMEOUT)
+}
+
+/// The probe's patience is a parameter so a test can wait out a loaded
+/// machine: a probe that times out reports no warning, which reads there as a
+/// missed one.
+fn system_bwrap_warning_for_path_within(
+    system_bwrap_path: Option<&Path>,
+    probe_timeout: Duration,
+) -> Option<String> {
     if is_wsl1() {
         return Some(WSL1_BWRAP_WARNING.to_string());
     }
@@ -65,7 +75,7 @@ fn system_bwrap_warning_for_path(system_bwrap_path: Option<&Path>) -> Option<Str
         return Some(MISSING_BWRAP_WARNING.to_string());
     };
 
-    if !system_bwrap_has_user_namespace_access(system_bwrap_path, SYSTEM_BWRAP_PROBE_TIMEOUT) {
+    if !system_bwrap_has_user_namespace_access(system_bwrap_path, probe_timeout) {
         return Some(USER_NAMESPACE_WARNING.to_string());
     }
 
@@ -169,21 +179,26 @@ fn is_user_namespace_failure(output: &Output) -> bool {
 pub fn find_system_bwrap_in_path() -> Option<PathBuf> {
     let search_path = std::env::var_os("PATH")?;
     let cwd = std::env::current_dir().ok()?;
-    find_system_bwrap_in_search_paths(std::env::split_paths(&search_path), &cwd)
+    let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+    find_system_bwrap_in_search_paths(std::env::split_paths(&search_path), &cwd, appdir.as_deref())
 }
 
 fn find_system_bwrap_in_search_paths(
     search_paths: impl IntoIterator<Item = PathBuf>,
     cwd: &Path,
+    appdir: Option<&Path>,
 ) -> Option<PathBuf> {
     let search_path = std::env::join_paths(search_paths).ok()?;
     let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let cwd_is_root = cwd.parent().is_none();
+    let appdir = appdir.and_then(|path| std::fs::canonicalize(path).ok());
     which::which_in_all(SYSTEM_BWRAP_PROGRAM, Some(search_path), &cwd)
         .ok()?
         .find_map(|path| {
             let path = std::fs::canonicalize(path).ok()?;
-            if !cwd_is_root && path.starts_with(&cwd) {
+            if (!cwd_is_root && path.starts_with(&cwd))
+                || appdir.as_ref().is_some_and(|root| path.starts_with(root))
+            {
                 None
             } else {
                 Some(path)

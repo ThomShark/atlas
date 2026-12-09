@@ -160,8 +160,17 @@ fn nvm_path_walk() {
         .map(|e| e.path().join("bin"))
         .filter(|p| p.is_dir())
         .collect();
-    // Newest version first (lexicographic — fine for vMAJOR.MINOR.PATCH).
-    versions.sort();
+    // Compare numeric semver components; v22 must precede v9.
+    versions.sort_by_key(|path| {
+        path.parent()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default()
+            .trim_start_matches('v')
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect::<Vec<_>>()
+    });
     versions.reverse();
     let extras: Vec<String> = versions
         .into_iter()
@@ -170,7 +179,21 @@ fn nvm_path_walk() {
     if extras.is_empty() {
         return;
     }
-    prepend_to_path(&extras);
+    let mut parts: Vec<_> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for extra in extras {
+        let extra = std::path::PathBuf::from(extra);
+        if !parts.contains(&extra) {
+            parts.push(extra);
+        }
+    }
+    if let Ok(path) = std::env::join_paths(parts) {
+        // Startup-only, as sanitize_host_env documents.
+        unsafe {
+            std::env::set_var("PATH", path);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -251,9 +274,25 @@ mod probe_tests {
 
     /// A "shell" that takes `-lic <script>` like the real one and does what
     /// `body` says. The probe is what is under test, not zsh.
+    /// An executable script standing in for the login shell.
+    ///
+    /// `cp` writes the executable, not this process. Tests run on parallel
+    /// threads, and Linux refuses to exec a file any process holds open for
+    /// writing (ETXTBSY): had this thread written it, a sibling test forking
+    /// while the file was open would carry that descriptor into its child
+    /// until the child's own exec, and the probe's spawn would fail. That made
+    /// both probe tests flaky (2 runs in 60, as `a prompt shell answers` or a
+    /// missing pid file). The script `cp` copies from is never executed.
     fn fake_shell(dir: &std::path::Path, body: &str) -> String {
+        let source = dir.join("shell.txt");
         let path = dir.join("shell");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::write(&source, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg(&source)
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "cp wrote the fake shell");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path.to_string_lossy().into_owned()
     }

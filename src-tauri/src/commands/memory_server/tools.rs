@@ -58,7 +58,10 @@ notes, the project's conventions, and the tail of the previous session.
 2. Before asking the user about project history, conventions or past choices, and before trying \
 an approach that may already have failed, call memory_search.
 3. When you resume after a pause or a long task, call memory_changes to see what other sessions \
-recorded since you last looked.
+recorded since you last looked. Another session may be recording right now: if memory has \
+nothing on something you were told is already decided, call memory_changes with wait_seconds \
+(up to 30) before you conclude it is not recorded. A result carrying \"changedSince\" means other sessions wrote after \
+your last look.
 4. When the user states a preference or corrects you, remember it as a preference, with the rule \
 to follow next time. When you decide something, learn a durable fact, hit a dead end, or work \
 out how the system fits together, call memory_remember. Save what a later session needs: decisions and why, \
@@ -233,8 +236,14 @@ pub(super) fn tools() -> Vec<Tool> {
             "What other sessions recorded since this session last looked (its briefing or its last \
              call here): new or edited entries of every kind, newest first. Call it when resuming \
              after a pause or a long task. Empty when nothing changed. When the result says \
-             \"more\": true, call it again for the next page.",
-            json!({ "type": "object", "properties": {} }),
+             \"more\": true, call it again for the next page. With `wait_seconds`, a call that \
+             finds nothing new waits up to that long (at most 30) and returns as soon as another \
+             session records something: use it when another session may be recording what you \
+             need right now.",
+            json!({ "type": "object", "properties": {
+                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": CHANGES_MAX_WAIT_SECS,
+                    "description": "Wait this long for another session's write when nothing is new." }
+            } }),
         ),
         tool(
             "memory_search",
@@ -413,6 +422,15 @@ struct IdArgs {
 }
 
 #[derive(Deserialize)]
+struct ChangesArgs {
+    #[serde(default)]
+    wait_seconds: Option<u64>,
+}
+
+/// The longest a `memory_changes` call waits for another session's write.
+const CHANGES_MAX_WAIT_SECS: u64 = 30;
+
+#[derive(Deserialize)]
 struct WhyArgs {
     #[serde(default)]
     path: Option<String>,
@@ -452,6 +470,90 @@ fn args<T: for<'de> Deserialize<'de>>(
 }
 
 // ── Results ──────────────────────────────────────────────────────────────────
+
+/// How many memories other sessions wrote or forgot in `cwd`'s record since
+/// `since`, counted up to [`PENDING_COUNT_MAX`].
+fn pending_changes(cwd: &str, since: i64, own_session: &str) -> usize {
+    let Ok(store) = shared_memory::store_for(cwd) else {
+        return 0;
+    };
+    let mut n = store
+        .forgotten_since(since, own_session)
+        .map_or(0, |f| f.len());
+    for kind in EntryKind::ALL {
+        if n >= PENDING_COUNT_MAX {
+            break;
+        }
+        n += store
+            .changed_since(kind, since, own_session, PENDING_COUNT_MAX - n)
+            .map_or(0, |e| e.len());
+    }
+    n.min(PENDING_COUNT_MAX)
+}
+
+/// The most changes [`pending_changes`] counts: the hint says "there is
+/// something", `memory_changes` says what.
+const PENDING_COUNT_MAX: usize = 20;
+
+/// `result` with `"changedSince"` added to its JSON object when `pending` is
+/// not zero. Errors and non-object results pass through unchanged.
+fn with_changed_since(result: CallToolResult, pending: usize) -> CallToolResult {
+    if pending == 0 || result.is_error.unwrap_or(false) {
+        return result;
+    }
+    let Some(text) = result
+        .content
+        .iter()
+        .find_map(|c| c.as_text().map(|t| t.text.clone()))
+    else {
+        return result;
+    };
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&text) else {
+        return result;
+    };
+    let count = if pending >= PENDING_COUNT_MAX {
+        format!("{PENDING_COUNT_MAX} or more")
+    } else {
+        pending.to_string()
+    };
+    map.insert(
+        "changedSince".into(),
+        json!({
+            "count": pending,
+            "note": format!("Other sessions recorded {count} change(s) since you last looked; call memory_changes."),
+        }),
+    );
+    ok_json(Value::Object(map))
+}
+
+/// A refusal when `grant`'s session tries to dismiss (forget, or call wrong
+/// or stale) memory `id` while `id` is marked as conflicting with a memory
+/// this session wrote last: a session does not settle a conflict it is part
+/// of. The user does, in Memory ▸ Review. `None` when it may go ahead.
+fn settled_by_the_user(grant: &Grant, id: i64) -> Option<CallToolResult> {
+    let store = shared_memory::store_for(&grant.cwd).ok()?;
+    let links = store.links(atlas_memory::record::LINK_CONTRADICTS).ok()?;
+    let own = links.iter().find_map(|&(a, b)| {
+        let other = if a == id {
+            b
+        } else if b == id {
+            a
+        } else {
+            return None;
+        };
+        store
+            .peek(other)
+            .ok()
+            .flatten()
+            .filter(|e| e.session_id == grant.session_id)
+            .map(|e| e.id)
+    })?;
+    Some(tool_error(format!(
+        "not changed: memory {id} is marked as conflicting with memory {own}, which this session \
+         wrote. A session does not settle a conflict it is part of; the user decides between \
+         them. Leave both as they are."
+    )))
+}
 
 fn ok_json(value: Value) -> CallToolResult {
     CallToolResult::success(vec![Content::text(value.to_string())])
@@ -519,7 +621,8 @@ fn check_entries(sources: &Sources, cwd: &str, entries: &[Entry]) -> Checked {
         let results: Vec<(Validity, Citation)> = match &sources.check {
             Some(check) => check(root.as_path(), cites.as_slice()),
             None => {
-                let r = atlas_memory::citation::FileResolver::new(&root);
+                let r =
+                    atlas_memory::citation::FileResolver::with_worktrees(&root, store.scope_dirs());
                 cites.iter().map(|c| default_cache().check(c, &r)).collect()
             }
         };
@@ -612,23 +715,66 @@ pub(super) fn capped_handoff(note: &atlas_memory::handoff::HandoffNote, cap: usi
             *plan = plan.chars().take(1000).collect::<String>() + "…";
         }
     }
-    loop {
-        let value = serde_json::to_value(&note).unwrap_or(Value::Null);
-        if value.to_string().len() <= cap {
-            return value;
-        }
-        let cut = note.files.pop().is_some()
-            || note.failed_tools.pop().is_some()
-            || note.facts.pop().is_some()
-            || note.architecture.pop().is_some()
-            || note.commits.pop().is_some()
-            || note.failures.pop().is_some()
-            || note.decisions.pop().is_some()
-            || note.open_items.pop().is_some();
-        if !cut {
-            return value;
+    // Items are dropped from the end of each list, lists in a fixed order
+    // (files first, open items last), until the note fits. Every drop makes
+    // it shorter, so the result is fixed by one number, how many items go:
+    // find the fewest that fit by bisection, not by re-serialising after
+    // each drop (quadratic for a session that logged thousands of facts).
+    let total = handoff_items(&note);
+    let fits = |drop: usize| {
+        let mut n = note.clone();
+        drop_handoff_items(&mut n, drop);
+        let value = serde_json::to_value(&n).unwrap_or(Value::Null);
+        (value.to_string().len() <= cap, value)
+    };
+    let (ok, value) = fits(0);
+    if ok {
+        return value;
+    }
+    let (mut lo, mut hi) = (0, total); // `lo` does not fit, `hi` does
+    let (all_dropped_fits, all_dropped) = fits(hi);
+    if !all_dropped_fits {
+        return all_dropped;
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid).0 {
+            hi = mid;
+        } else {
+            lo = mid;
         }
     }
+    fits(hi).1
+}
+
+/// How many items [`drop_handoff_items`] can drop from `note`.
+fn handoff_items(note: &atlas_memory::handoff::HandoffNote) -> usize {
+    note.files.len()
+        + note.failed_tools.len()
+        + note.facts.len()
+        + note.architecture.len()
+        + note.commits.len()
+        + note.failures.len()
+        + note.decisions.len()
+        + note.open_items.len()
+}
+
+/// Drop `n` items from the ends of `note`'s lists, emptying them in the
+/// order [`capped_handoff`] cuts them.
+fn drop_handoff_items(note: &mut atlas_memory::handoff::HandoffNote, mut n: usize) {
+    fn cut<T>(list: &mut Vec<T>, n: &mut usize) {
+        let k = (*n).min(list.len());
+        list.truncate(list.len() - k);
+        *n -= k;
+    }
+    cut(&mut note.files, &mut n);
+    cut(&mut note.failed_tools, &mut n);
+    cut(&mut note.facts, &mut n);
+    cut(&mut note.architecture, &mut n);
+    cut(&mut note.commits, &mut n);
+    cut(&mut note.failures, &mut n);
+    cut(&mut note.decisions, &mut n);
+    cut(&mut note.open_items, &mut n);
 }
 
 /// `result`'s JSON object with the index's `documents` added.
@@ -757,6 +903,27 @@ impl MemoryTools {
 
     async fn dispatch(&self, grant: Grant, request: CallToolRequestParams) -> CallToolResult {
         let name = request.name.to_string();
+        let session = grant.session_id.clone();
+        let cwd = grant.cwd.clone();
+        let result = self.dispatch_tool(grant, request).await;
+        // The briefing and the changes call are how a session looks; every
+        // other result says when there is something new to look at, because
+        // nothing is pushed and a session working alongside another would
+        // otherwise not know.
+        if matches!(name.as_str(), "memory_briefing" | "memory_changes") {
+            return result;
+        }
+        let Some(since) = self.clocks.last_look(&session) else {
+            return result;
+        };
+        let pending = run_blocking(move || pending_changes(&cwd, since, &session))
+            .await
+            .unwrap_or(0);
+        with_changed_since(result, pending)
+    }
+
+    async fn dispatch_tool(&self, grant: Grant, request: CallToolRequestParams) -> CallToolResult {
+        let name = request.name.to_string();
         // Recorded BEFORE the sharing gate, and before dispatch. Reaching for
         // memory is what counts as reading it: an agent that called a read
         // tool and got the switched-off note, or an error, still looked. The
@@ -771,7 +938,14 @@ impl MemoryTools {
         }
         match name.as_str() {
             "memory_briefing" => self.briefing(grant).await,
-            "memory_changes" => self.changes(grant).await,
+            "memory_changes" => {
+                let wait = match args::<ChangesArgs>(&request) {
+                    Ok(a) => a.wait_seconds.unwrap_or(0).min(CHANGES_MAX_WAIT_SECS),
+                    Err(refused) => return refused,
+                };
+                self.changes(grant, wait).await
+            }
+
             "memory_search" => self.search(grant, request).await,
             "memory_forget" => self.forget(grant, request).await,
             "memory_why" => {
@@ -835,9 +1009,21 @@ impl MemoryTools {
             grant.session_id.clone(),
             self.sources.capture.clone(),
         );
+        let stale = briefing.stale_contents.clone();
         let handoff = run_blocking(move || {
             let store = shared_memory::store_for(&cwd).ok()?;
-            super::briefing::read_handoff(&store, &own, &reader.stores(&cwd))
+            let mut note = super::briefing::read_handoff(&store, &own, &reader.stores(&cwd))?;
+            // A memory whose evidence no longer holds leaves the note as it
+            // leaves the index.
+            for list in [
+                &mut note.decisions,
+                &mut note.failures,
+                &mut note.facts,
+                &mut note.architecture,
+            ] {
+                list.retain(|item| !stale.contains(item));
+            }
+            Some(note)
         })
         .await;
         // Always present, as the tool description promises: `null` when no
@@ -851,9 +1037,29 @@ impl MemoryTools {
     }
 
     /// `memory_changes`: what other sessions wrote since this one last looked.
-    async fn changes(&self, grant: Grant) -> CallToolResult {
-        let since = self.clocks.last_look(&grant.session_id).unwrap_or(0);
+    async fn changes(&self, grant: Grant, wait_secs: u64) -> CallToolResult {
+        let looked = self.clocks.last_look(&grant.session_id);
+        let since = looked.unwrap_or(0);
+        // Waiting: poll the record's indexed change query until another
+        // session writes or the time is up. Nothing is pushed to an agent,
+        // so this is how one that needs another's decision can wait for it.
+        // A session that ends meanwhile loses its clock: stop then too.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+        while wait_secs > 0 && std::time::Instant::now() < deadline {
+            if looked.is_some() && self.clocks.last_look(&grant.session_id).is_none() {
+                break;
+            }
+            let (cwd, own) = (grant.cwd.clone(), grant.session_id.clone());
+            let pending = run_blocking(move || pending_changes(&cwd, since, &own))
+                .await
+                .unwrap_or(0);
+            if pending > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
         let (cwd, own) = (grant.cwd.clone(), grant.session_id.clone());
+
         let read = run_blocking(move || {
             let store = shared_memory::store_for(&cwd)?;
             let changes =
@@ -886,6 +1092,10 @@ impl MemoryTools {
             Err(refused) => return refused,
         };
         let id = args.id;
+        let check = grant.clone();
+        if let Ok(Some(refused)) = run_blocking(move || settled_by_the_user(&check, id)).await {
+            return refused;
+        }
         let (memory, cwd, session) = (
             self.memory.clone(),
             grant.cwd.clone(),
@@ -1112,10 +1322,21 @@ fn record_call(
                     let one = std::slice::from_ref(&r.entry);
                     let checked = check_entries(sources, &grant.cwd, one);
                     let writers = sources_of(&grant.cwd, one);
-                    ok_json(json!({
+                    let mut out = json!({
                         "outcome": r.outcome.as_str(),
                         "entry": entry_with_sources(&r.entry, &writers, 0, &checked),
-                    }))
+                    });
+                    if let Some(kept) = r.displaced {
+                        out["displaced"] = json!({
+                            "id": kept,
+                            "note": format!(
+                                "This replaced wording another session wrote and dropped it. That \
+                                 wording is kept as memory {kept}, and the two are marked as \
+                                 conflicting until the user decides between them."
+                            ),
+                        });
+                    }
+                    ok_json(out)
                 }
                 Err(e) => tool_error(format!("not remembered: {e}")),
             }
@@ -1131,6 +1352,11 @@ fn record_call(
                     args.verdict
                 ));
             };
+            if verdict != atlas_memory::record::Verdict::Useful {
+                if let Some(refused) = settled_by_the_user(grant, args.id) {
+                    return refused;
+                }
+            }
             let writer = Writer {
                 agent: grant.agent.clone(),
                 session_id: grant.session_id.clone(),
@@ -1303,5 +1529,6 @@ impl ServerHandler for MemoryTools {
 pub fn tenant(tools: MemoryTools) -> Tenant {
     let gate = tools.gate.clone();
     Tenant::new(MEMORY_SERVER_NAME, MCP_PATH, tools)
+        .advertising(crate::commands::tool_servers::tool_names(&tools_list()))
         .gated_by(gate, "shared memory is off for this project")
 }

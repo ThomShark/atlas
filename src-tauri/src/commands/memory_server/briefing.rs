@@ -186,6 +186,9 @@ pub(super) struct Briefing {
     pub synced_to: i64,
     /// Active durable entries left out because their evidence is stale.
     pub stale_hidden: usize,
+    /// The words of those entries: the handoff note must not carry them
+    /// either, or a stale memory reaches the agent unmarked by another door.
+    pub stale_contents: Vec<String>,
     /// What the evidence of the durable entries said (M3).
     pub checked: Checked,
 }
@@ -261,6 +264,7 @@ pub(super) fn read_briefing(
         index: rank_index(&fresh, now),
         synced_to,
         stale_hidden: stale.len(),
+        stale_contents: stale.iter().map(|e| e.content.clone()).collect(),
         checked,
     })
 }
@@ -491,6 +495,13 @@ pub(super) fn entry_json(e: &Entry) -> Value {
     }
     if e.is_candidate() {
         value["candidate"] = json!(true);
+    }
+    // A wording another session displaced is kept under `key~revision`:
+    // say what it is the earlier wording of.
+    if let Some((key, rev)) = e.key.rsplit_once('~') {
+        if !key.is_empty() && !rev.is_empty() && rev.bytes().all(|c| c.is_ascii_digit()) {
+            value["earlierWordingOf"] = json!({ "key": key, "revision": rev.parse::<i64>().ok() });
+        }
     }
     value
 }

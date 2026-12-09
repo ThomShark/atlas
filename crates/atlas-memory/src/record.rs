@@ -371,6 +371,73 @@ const MIN_SIMILARITY: f32 = 0.35;
 /// unicode61, so `JWTs` finds `JWT` and `signing` finds `sign`.
 pub(crate) const FTS_TOKENIZE: &str = "porter unicode61 remove_diacritics 2";
 
+/// The trust prior's rank for an unconfirmed candidate (confirmed memories
+/// take 1). At weight 0.5 the gap is worth about four places of one leg near
+/// the top, so a candidate that a leg ranks first lands at about fifth.
+const CANDIDATE_PRIOR_RANK: usize = 11;
+
+/// How recently a memory was written, as a band from 1 (the last day) to 4
+/// (older than 30 days): the recency prior of search.
+fn recency_band(now: i64, written: i64) -> usize {
+    const DAY: i64 = 86_400_000;
+    match now.saturating_sub(written) {
+        age if age < DAY => 1,
+        age if age < 7 * DAY => 2,
+        age if age < 30 * DAY => 3,
+        _ => 4,
+    }
+}
+
+/// Whether `new`, replacing `old`, drops `old`'s wording rather than
+/// extending it: less than [`WORDS_KEPT_BELOW`] of `old`'s content words or
+/// [`PAIRS_KEPT_BELOW`] of its ordered word pairs survive, or `new` says it
+/// supersedes an earlier revision. Tuned on the agent study's recorded
+/// replacements: it caught all 79 that dropped another writer's decision and
+/// fired on 2 of 237 that kept everything.
+pub fn displaces(old: &str, new: &str) -> bool {
+    const STOP: [&str; 23] = [
+        "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have", "in", "is",
+        "it", "its", "of", "on", "or", "the", "to", "was", "with",
+    ];
+    let words = |t: &str| -> Vec<String> {
+        t.to_lowercase()
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty() && !STOP.contains(w))
+            .map(str::to_string)
+            .collect()
+    };
+    let lower = new.to_lowercase();
+    if ["supersed", "previous revision", "earlier revision"]
+        .iter()
+        .any(|p| lower.contains(p))
+    {
+        return true;
+    }
+    let old_words = words(old);
+    if old_words.is_empty() {
+        return false;
+    }
+    let new_words = words(new);
+    let kept_share = |old: &[String], new: &std::collections::HashSet<&[String]>, n: usize| {
+        let parts: Vec<&[String]> = old.windows(n).collect();
+        if parts.is_empty() {
+            return 1.0;
+        }
+        parts.iter().filter(|p| new.contains(*p)).count() as f64 / parts.len() as f64
+    };
+    let singles: std::collections::HashSet<&[String]> = new_words.windows(1).collect();
+    let pairs: std::collections::HashSet<&[String]> = new_words.windows(2).collect();
+    // Words alone miss a rule turned round ("a list, never a tuple" against
+    // "a tuple, never a list" has every word in common); ordered pairs of
+    // words catch it, and a merge keeps the old sentence's pairs whole.
+    kept_share(&old_words, &singles, 1) < WORDS_KEPT_BELOW
+        || kept_share(&old_words, &pairs, 2) < PAIRS_KEPT_BELOW
+}
+
+/// See [`displaces`].
+const WORDS_KEPT_BELOW: f64 = 0.85;
+const PAIRS_KEPT_BELOW: f64 = 0.75;
+
 /// An FTS5 MATCH expression for free text: its words, each quoted, OR-ed.
 /// One- and two-letter words (`is`, `a`, `of`) are left out when the text has
 /// a longer one, so they do not pull in every entry that uses them. `None`
@@ -575,6 +642,10 @@ pub struct Remembered {
     /// The surviving entry, as stored.
     pub entry: Entry,
     pub outcome: WriteOutcome,
+    /// When an agent's replace dropped another writer's wording: the entry
+    /// that now keeps that wording, linked to `entry` as contradicting
+    /// ([`displaces`]).
+    pub displaced: Option<i64>,
 }
 
 // ── Scope registry ───────────────────────────────────────────────────────────
@@ -1154,7 +1225,9 @@ impl RecordStore {
     }
 
     /// Entries of `kind` changed after `since` by any session but
-    /// `exclude_session`, oldest first by `(updated_at, id)`, at most `limit`.
+    /// `exclude_session`, oldest first by `(updated_at, id)`. Includes all
+    /// rows tied at the limit's final timestamp so a timestamp cursor cannot
+    /// skip the remainder of a bulk update.
     /// What a changes call pages through. The session is whoever made the
     /// latest change (`changed_by`), not the entry's last content writer: an
     /// archive, a verdict or a rewind by another session reaches the writer,
@@ -1166,13 +1239,25 @@ impl RecordStore {
         exclude_session: &str,
         limit: usize,
     ) -> Result<Vec<Entry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT * FROM entries WHERE kind = ?1 AND updated_at > ?2 AND changed_by <> ?3 \
-             ORDER BY updated_at ASC, id ASC LIMIT ?4",
+            "WITH selected AS (SELECT updated_at FROM entries \
+             WHERE kind = ?1 AND updated_at > ?2 AND changed_by <> ?3 \
+             ORDER BY updated_at ASC, id ASC LIMIT ?4) \
+             SELECT * FROM entries WHERE kind = ?1 AND updated_at > ?2 AND changed_by <> ?3 \
+             AND updated_at <= (SELECT MAX(updated_at) FROM selected) \
+             ORDER BY updated_at ASC, id ASC",
         )?;
         let rows = stmt.query_map(
-            params![kind.as_str(), since, exclude_session, limit as i64],
+            params![
+                kind.as_str(),
+                since,
+                exclude_session,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
             entry_from_row,
         )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1191,12 +1276,28 @@ impl RecordStore {
     /// Entries whose content or key contains `query` (case-insensitive),
     /// optionally restricted to `kinds`, most recently written first.
     pub fn query(&self, query: &str, kinds: &[EntryKind], limit: usize) -> Result<Vec<Entry>> {
+        self.query_filtered(query, kinds, limit, true)
+    }
+
+    fn query_filtered(
+        &self,
+        query: &str,
+        kinds: &[EntryKind],
+        limit: usize,
+        include_archived: bool,
+    ) -> Result<Vec<Entry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let q = query.trim().to_lowercase();
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT * FROM entries ORDER BY updated_at DESC, id DESC")?;
         let mut out = Vec::new();
         for row in stmt.query_map([], entry_from_row)? {
             let e = row?;
+            if !include_archived && e.state == State::Archived {
+                continue;
+            }
             if !kinds.is_empty() && !kinds.contains(&e.kind) {
                 continue;
             }
@@ -1288,6 +1389,7 @@ impl RecordStore {
 
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        let mut replaced_other: Option<Entry> = None;
         let (id, outcome) = match find_identity(&tx, &e)? {
             Some(found) => {
                 if !e.key.is_empty() && found.content_hash != content_hash(&e.content) {
@@ -1310,9 +1412,25 @@ impl RecordStore {
                     return Ok(Remembered {
                         entry,
                         outcome: WriteOutcome::Merged,
+                        displaced: None,
                     });
                 }
-                write_identity(&tx, &e, found)?
+                // What an agent's replace would overwrite, when another
+                // session wrote it: kept below if the new text drops it.
+                let before = if matches!(guard, Guard::Expect(_)) && !e.key.is_empty() {
+                    tx.query_row(
+                        "SELECT * FROM entries WHERE id = ?1",
+                        [found.id],
+                        entry_from_row,
+                    )
+                    .optional()?
+                    .filter(|old| old.session_id != e.session_id)
+                } else {
+                    None
+                };
+                let written = write_identity(&tx, &e, found)?;
+                replaced_other = before.filter(|_| written.1 == WriteOutcome::Replaced);
+                written
             }
             None => match vector
                 .as_ref()
@@ -1386,8 +1504,54 @@ impl RecordStore {
                 params![id, seq as i64],
             )?;
         }
+        // Another writer's wording the new text drops is not lost: it stays
+        // an active memory of its own, attributed to its writer, and the two
+        // are linked as contradicting, so every reader sees the conflict and
+        // the review queue offers it to the user.
+        let mut kept_vector: Option<(String, Vec<f32>)> = None;
+        let displaced = match replaced_other.filter(|old| displaces(&old.content, &e.content)) {
+            Some(old) => {
+                let kept = NewEntry {
+                    kind: old.kind,
+                    key: format!("{}~{}", old.key, old.rev),
+                    content: old.content.clone(),
+                    source: old.source.clone(),
+                    agent: old.agent.clone(),
+                    session_id: old.session_id.clone(),
+                    confidence: old.confidence,
+                    at: e.at,
+                };
+                let kept_id = insert_entry(&tx, &kept)?;
+                let kept_rev = after_write(&tx, kept_id, "insert", false, Some(By::of(&kept)))?;
+                tx.execute(
+                    "UPDATE revisions SET note = ?2 WHERE rev = ?1",
+                    params![
+                        kept_rev,
+                        format!("kept: displaced from `{}` by revision {rev}", old.key)
+                    ],
+                )?;
+                let (a, b) = link_order(id, kept_id, LINK_CONTRADICTS);
+                tx.execute(
+                    "INSERT OR IGNORE INTO links (a, b, rel, at, by) VALUES (?1, ?2, ?3, ?4, 'atlas')",
+                    params![a, b, LINK_CONTRADICTS, e.at],
+                )?;
+                // Searchable by meaning at once, as any insert is: the old
+                // wording's vector is already in the cache.
+                kept_vector = vector.as_ref().and_then(|(model, _)| {
+                    cached(&tx, model, &old.content)
+                        .ok()
+                        .flatten()
+                        .map(|v| (model.to_string(), v))
+                });
+                Some(kept_id)
+            }
+            None => None,
+        };
         let entry = tx.query_row("SELECT * FROM entries WHERE id = ?1", [id], entry_from_row)?;
         tx.commit()?;
+        if let (Some(kept), Some((model, v))) = (displaced, &kept_vector) {
+            self.index_put(kept, model, v);
+        }
         match (new_vector, outcome) {
             (Some((model, v)), _) => self.index_put(id, model, v),
             // A replace that could not be embedded: the index's vector for
@@ -1399,7 +1563,11 @@ impl RecordStore {
             }
             _ => {}
         }
-        Ok(Remembered { entry, outcome })
+        Ok(Remembered {
+            entry,
+            outcome,
+            displaced,
+        })
     }
 
     /// The stored entry of `e`'s kind most similar to `v`, if at or above
@@ -1723,7 +1891,7 @@ impl RecordStore {
         now: i64,
     ) -> Result<Vec<SearchHit>> {
         if query.trim().is_empty() {
-            let out = self.query("", kinds, limit)?;
+            let out = self.query_filtered("", kinds, limit, false)?;
             self.mark_used(&out, now)?;
             return Ok(out
                 .into_iter()
@@ -1784,22 +1952,38 @@ impl RecordStore {
             1.0,
             dense.into_iter().filter(|id| candidates.contains_key(id)),
         );
-        let mut by_trust: Vec<&Entry> = candidates.values().collect();
-        by_trust.sort_by(|a, b| {
-            (a.state == State::Candidate)
-                .cmp(&(b.state == State::Candidate))
-                .then(b.confidence.total_cmp(&a.confidence))
-                .then(a.id.cmp(&b.id))
-        });
-        fusion.prior("trust", 0.5, by_trust.iter().map(|e| e.id));
-        let mut by_recent: Vec<&Entry> = candidates.values().collect();
-        by_recent.sort_by_key(|e| {
-            (
-                std::cmp::Reverse(e.last_used_at.unwrap_or(0).max(e.updated_at)),
-                e.id,
-            )
-        });
-        fusion.prior("recent", 0.3, by_recent.iter().map(|e| e.id));
+        // The priors re-rank what the legs found; they must not out-vote them.
+        // Trust: every confirmed memory shares rank 1, so confirmed memories
+        // are never ordered by anything arbitrary (their id, an agent's 1.0
+        // confidence). An unconfirmed candidate takes rank
+        // `CANDIDATE_PRIOR_RANK`: it moves down a few places, and is not
+        // pushed behind every confirmed memory that shares a word with the
+        // query. (Fusion works on positions, not match strength, so "a few
+        // places" is all the prior can express.)
+        fusion.prior_ranked(
+            "trust",
+            0.5,
+            candidates.values().map(|e| {
+                let rank = if e.state == State::Candidate {
+                    CANDIDATE_PRIOR_RANK
+                } else {
+                    1
+                };
+                (e.id, rank)
+            }),
+        );
+        // Recency: a tie-breaker between memories the legs find about equally
+        // relevant. Coarse age bands of when the memory was written, ranked
+        // 1 to 4, so the whole spread is smaller than one step of a leg. Not
+        // `last_used_at`: search stamps every hit as used, and counting that
+        // would lift whatever an earlier search returned, right or wrong.
+        fusion.prior_ranked(
+            "recent",
+            0.3,
+            candidates
+                .values()
+                .map(|e| (e.id, recency_band(now, e.updated_at))),
+        );
         let hits: Vec<SearchHit> = fusion
             .finish()
             .into_iter()
@@ -2312,6 +2496,33 @@ impl RecordStore {
             };
             if texts.is_empty() {
                 return Ok(false);
+            }
+            // A wording another session displaced is kept as its own entry,
+            // keyed `key~rev`. Erasing this entry while such a copy still
+            // holds one of its wordings would leave the text behind: name the
+            // copy, to be forgotten and purged first.
+            let copies: Vec<i64> = {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT c.entry_id FROM revisions c \
+                     JOIN (SELECT DISTINCT key FROM revisions WHERE entry_id = ?1 AND key <> '') k \
+                       ON c.key LIKE k.key || '~%' \
+                     WHERE c.entry_id <> ?1 AND c.op <> 'purge' AND c.content <> '' \
+                       AND c.content IN (SELECT content FROM revisions WHERE entry_id = ?1 AND op <> 'purge') \
+                     ORDER BY c.entry_id",
+                )?;
+                let rows = stmt.query_map([id], |r| r.get(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if !copies.is_empty() {
+                let list = copies
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                anyhow::bail!(
+                    "memory {id}'s wording is also kept in memory {list} (an earlier wording \
+                     another session displaced); forget and purge that first"
+                );
             }
             let (first, kind, at): (i64, String, i64) = tx.query_row(
                 "SELECT MIN(rev), \
@@ -4468,6 +4679,31 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Credentials in the shapes agent transcripts carry them (ATL-1013). Each
+    /// leaked through `redact` until the credential layer learned the shape.
+    #[test]
+    fn redact_scrubs_credentials_as_transcripts_carry_them() {
+        for (input, secret) in [
+            (
+                "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl",
+                "eyJhbGciOiJIUzI1NiJ9",
+            ),
+            ("password: hunter2hunter2", "hunter2hunter2"),
+            (
+                "database:\n  user: app\n  password: hunter2hunter2\n",
+                "hunter2hunter2",
+            ),
+            (
+                r#"{"user": "app", "password": "hunter2hunter2"}"#,
+                "hunter2hunter2",
+            ),
+        ] {
+            let out = redact(input);
+            assert!(!out.contains(secret), "leaked {secret:?}: {out}");
+            assert!(out.contains(atlas_redact::PLACEHOLDER), "{out}");
+        }
+    }
+
     #[test]
     fn a_secret_in_any_write_lands_redacted() {
         let root = temp_root("redact");
@@ -5824,6 +6060,400 @@ pub(crate) mod tests {
         assert_eq!(fts_query("!!"), None);
     }
 
+    /// Many memories share a common word, one names the identifier: the
+    /// priors must not lift the shared-word memories over the match.
+    #[test]
+    fn an_exact_match_is_not_outranked_by_older_or_newer_neighbours() {
+        let root = temp_root("rank-ties");
+        let store = open_scope(&root).unwrap();
+        let day = 86_400_000;
+        let now = 400 * day;
+        for i in 0..60 {
+            let at = now - (i % 50) * day;
+            store
+                .remember(
+                    tool_write(
+                        EntryKind::Fact,
+                        "",
+                        &format!("service {i} retries with backoff"),
+                        at,
+                    ),
+                    at,
+                )
+                .unwrap();
+        }
+        let old = now - 200 * day;
+        store
+            .remember(
+                tool_write(
+                    EntryKind::Fact,
+                    "",
+                    "service zephyr41 retries with backoff",
+                    old,
+                ),
+                old,
+            )
+            .unwrap();
+        for _ in 0..3 {
+            let hits = store
+                .search_explained("zephyr41 retries backoff", &[], 5, now)
+                .unwrap();
+            assert_eq!(
+                hits[0].entry.content,
+                "service zephyr41 retries with backoff"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Search stamps its hits as used. A memory an earlier search returned
+    /// must not be lifted over a better match by that stamp.
+    #[test]
+    fn search_does_not_lift_what_it_returned_before() {
+        let root = temp_root("rank-used");
+        let store = open_scope(&root).unwrap();
+        let day = 86_400_000;
+        let now = 400 * day;
+        let at = now - 100 * day;
+        store
+            .remember(
+                tool_write(EntryKind::Fact, "", "the cache layer uses redis", at),
+                at,
+            )
+            .unwrap();
+        store
+            .remember(
+                tool_write(
+                    EntryKind::Fact,
+                    "",
+                    "the cache layer evicts with lru policy",
+                    at,
+                ),
+                at,
+            )
+            .unwrap();
+        for k in 0..5 {
+            store
+                .search_explained("cache layer redis", &[], 5, now + k)
+                .unwrap();
+        }
+        let hits = store
+            .search_explained("cache layer lru policy", &[], 5, now + 10)
+            .unwrap();
+        assert_eq!(
+            hits[0].entry.content,
+            "the cache layer evicts with lru policy"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn agent(session: &str, agent: &str, key: &str, content: &str, at: i64) -> NewEntry {
+        NewEntry {
+            source: agent.into(),
+            agent: agent.into(),
+            session_id: session.into(),
+            ..tool_write(EntryKind::Decision, key, content, at)
+        }
+    }
+
+    #[test]
+    fn displaces_tells_a_dropped_wording_from_an_extended_one() {
+        let old = "All extras helpers return a list, never a tuple.";
+        assert!(displaces(
+            old,
+            "All extras helpers return a tuple, never a list. unique_sorted follows it."
+        ));
+        assert!(!displaces(
+            old,
+            "All extras helpers return a list, never a tuple. pairwise_sums follows it."
+        ));
+        assert!(
+            displaces(
+                old,
+                "All extras helpers return a list, never a tuple, which supersedes nothing."
+            ),
+            "saying it supersedes counts, whatever it keeps"
+        );
+        assert!(!displaces("", "anything"));
+    }
+
+    /// Two agents record opposite rules under one key. The second, having
+    /// read the first's revision, replaces it: the first wording is kept as
+    /// its own active memory, by its own writer, linked as contradicting.
+    #[test]
+    fn another_writers_dropped_wording_is_kept_and_linked() {
+        let root = temp_root("displaced");
+        let store = open_scope(&root).unwrap();
+        let first = store
+            .remember_guarded(
+                agent(
+                    "s-a",
+                    "claude-code",
+                    "seq-type",
+                    "Helpers return a list, never a tuple.",
+                    10,
+                ),
+                10,
+                None,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(first.displaced, None);
+        let second = store
+            .remember_guarded(
+                agent(
+                    "s-b",
+                    "codex",
+                    "seq-type",
+                    "Helpers return a tuple, never a list.",
+                    20,
+                ),
+                20,
+                Some(first.entry.rev),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(second.outcome, WriteOutcome::Replaced);
+        let kept = second.displaced.expect("the dropped wording is kept");
+        let kept_entry = store.get(kept, 30).unwrap().unwrap();
+        assert_eq!(kept_entry.content, "Helpers return a list, never a tuple.");
+        assert_eq!(kept_entry.agent, "claude-code");
+        assert_eq!(kept_entry.state, State::Active);
+        assert!(store
+            .linked_pairs(&[LINK_CONTRADICTS])
+            .unwrap()
+            .contains(&(second.entry.id.min(kept), second.entry.id.max(kept))));
+        assert_eq!(store.verify_chain().unwrap(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A merge that keeps the other writer's words, and a session rewriting
+    /// its own memory, keep nothing apart.
+    #[test]
+    fn an_extending_merge_or_an_own_rewrite_keeps_nothing() {
+        let root = temp_root("not-displaced");
+        let store = open_scope(&root).unwrap();
+        let first = store
+            .remember_guarded(
+                agent(
+                    "s-a",
+                    "claude-code",
+                    "conv",
+                    "Helpers raise KeyError on empty keys.",
+                    10,
+                ),
+                10,
+                None,
+                &[],
+            )
+            .unwrap();
+        let merged = store
+            .remember_guarded(
+                agent(
+                    "s-b",
+                    "codex",
+                    "conv",
+                    "Helpers raise KeyError on empty keys. parse_bool returns None.",
+                    20,
+                ),
+                20,
+                Some(first.entry.rev),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(merged.displaced, None);
+        let own = store
+            .remember_guarded(
+                agent("s-b", "codex", "conv", "Something else entirely.", 30),
+                30,
+                None,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(own.outcome, WriteOutcome::Replaced);
+        assert_eq!(
+            own.displaced, None,
+            "its own wording is the session's to change"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An unconfirmed candidate moves down a few places and stays among the
+    /// first hits; it is not pushed behind every confirmed memory that shares
+    /// a word with the query. A confirmed memory as relevant goes first.
+    #[test]
+    fn a_candidate_moves_down_a_few_places_and_not_out_of_sight() {
+        let root = temp_root("rank-candidate");
+        let store = open_scope(&root).unwrap();
+        for i in 0..40 {
+            store
+                .remember(
+                    tool_write(
+                        EntryKind::Fact,
+                        "",
+                        &format!("deploys run nightly, batch {i}"),
+                        1,
+                    ),
+                    1,
+                )
+                .unwrap();
+        }
+        store
+            .upsert(NewEntry {
+                confidence: CANDIDATE_CONFIDENCE,
+                source: CAPTURE_SOURCE.into(),
+                ..tool_write(
+                    EntryKind::Fact,
+                    "c",
+                    "deploys need the quartz421 approval token",
+                    1,
+                )
+            })
+            .unwrap();
+        let pos =
+            |hits: &[SearchHit], text: &str| hits.iter().position(|h| h.entry.content == text);
+        let hits = store
+            .search_explained("quartz421 approval token deploys", &[], 10, 10)
+            .unwrap();
+        let at = pos(&hits, "deploys need the quartz421 approval token")
+            .expect("the candidate is among the first ten");
+        assert!((1..=5).contains(&at), "it moved down a few places, to {at}");
+        store
+            .remember(
+                tool_write(
+                    EntryKind::Fact,
+                    "k",
+                    "deploys need the quartz421 approval token first",
+                    2,
+                ),
+                2,
+            )
+            .unwrap();
+        let hits = store
+            .search_explained("quartz421 approval token deploys", &[], 10, 10)
+            .unwrap();
+        assert_eq!(
+            hits[0].entry.content,
+            "deploys need the quartz421 approval token first"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A displaced wording kept as its own entry still holds the text of
+    /// the original's earlier revision: purging the original is refused,
+    /// naming the copy, until the copy is forgotten and purged too.
+    #[test]
+    fn purge_names_a_kept_copy_that_still_holds_the_wording() {
+        let root = temp_root("purge-kept");
+        let store = open_scope(&root).unwrap();
+        let first = store
+            .remember_guarded(
+                agent(
+                    "s-a",
+                    "claude-code",
+                    "token",
+                    "The API token is sk-live-123, never rotate.",
+                    10,
+                ),
+                10,
+                None,
+                &[],
+            )
+            .unwrap();
+        let second = store
+            .remember_guarded(
+                agent("s-b", "codex", "token", "Rotate the API token weekly.", 20),
+                20,
+                Some(first.entry.rev),
+                &[],
+            )
+            .unwrap();
+        let kept = second.displaced.expect("kept");
+        let original = second.entry.id;
+        store.forget(original, 30, "user").unwrap();
+        let refused = store.purge(original).unwrap_err().to_string();
+        assert!(refused.contains(&kept.to_string()), "{refused}");
+        store.forget(kept, 40, "user").unwrap();
+        assert!(store.purge(kept).unwrap());
+        assert!(store.purge(original).unwrap());
+        assert_eq!(store.verify_chain().unwrap(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The kept wording is searchable by meaning at once, not only after the
+    /// reconciler's next vector sync.
+    #[test]
+    fn a_kept_copy_is_searchable_by_meaning_at_once() {
+        struct Words;
+        impl Embedder for Words {
+            fn embed(&self, text: &str) -> Option<Embedding> {
+                let mut v = vec![0f32; 64];
+                for w in text
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| w.len() > 2)
+                {
+                    let h = w
+                        .to_lowercase()
+                        .bytes()
+                        .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)));
+                    v[(h % 64) as usize] += 1.0;
+                }
+                v.iter().any(|x| *x != 0.0).then(|| Embedding {
+                    model: "words-64".into(),
+                    vector: v,
+                })
+            }
+            fn model_id(&self) -> Option<String> {
+                Some("words-64".into())
+            }
+        }
+        let root = temp_root("kept-dense");
+        let store = open_scope(&root).unwrap();
+        store.set_embedder(Some(std::sync::Arc::new(Words)));
+        let first = store
+            .remember_guarded(
+                agent(
+                    "s-a",
+                    "claude-code",
+                    "seq",
+                    "Helpers return a list, never a tuple.",
+                    10,
+                ),
+                10,
+                None,
+                &[],
+            )
+            .unwrap();
+        let second = store
+            .remember_guarded(
+                agent(
+                    "s-b",
+                    "codex",
+                    "seq",
+                    "Helpers return a tuple, never a list.",
+                    20,
+                ),
+                20,
+                Some(first.entry.rev),
+                &[],
+            )
+            .unwrap();
+        let kept = second.displaced.expect("kept");
+        let hits = store
+            .search_explained("helpers return list never tuple", &[], 5, 30)
+            .unwrap();
+        let hit = hits
+            .iter()
+            .find(|h| h.entry.id == kept)
+            .expect("the kept copy is found");
+        assert!(
+            hit.why.iter().any(|(leg, _)| *leg == "dense"),
+            "{:?}",
+            hit.why
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn meaning_and_words_fuse_and_candidates_rank_below_trusted() {
         let root = temp_root("hybrid");
@@ -5895,6 +6525,7 @@ pub(crate) mod tests {
         let root = temp_root("evidence");
         let store = open_scope(&root).unwrap();
         let c1 = Citation {
+            worktree_root: None,
             path: "src/a.rs".into(),
             start_line: 1,
             end_line: 2,
@@ -5902,6 +6533,7 @@ pub(crate) mod tests {
             hash: "h1".into(),
         };
         let c2 = Citation {
+            worktree_root: None,
             path: "src/b.rs".into(),
             start_line: 3,
             end_line: 3,
@@ -6021,6 +6653,62 @@ pub(crate) mod tests {
             store.get(cand.id, now + 2).unwrap().unwrap().state,
             State::Archived
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_empty_search_never_uses_archived_entries() {
+        let root = temp_root("blank-search-archive");
+        let store = open_scope(&root).unwrap();
+        let old = store
+            .remember(
+                tool_write(EntryKind::Fact, "archived", "obsolete fact", 1),
+                1,
+            )
+            .unwrap()
+            .entry;
+        store
+            .feedback(old.id, Verdict::Wrong, "obsolete", "agent", "other", 2)
+            .unwrap();
+        let before = store.peek(old.id).unwrap().unwrap();
+        assert!(store.search("  ", &[], 20, 100).unwrap().is_empty());
+        let after = store.peek(old.id).unwrap().unwrap();
+        assert_eq!(after.last_used_at, before.last_used_at);
+        assert_eq!(after.state, State::Archived);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn changes_include_every_row_at_the_page_boundary_timestamp() {
+        let root = temp_root("change-ties");
+        let store = open_scope(&root).unwrap();
+        for n in 0..24 {
+            store
+                .upsert(tool_write(
+                    EntryKind::Fact,
+                    &format!("key-{n}"),
+                    &format!("bulk fact {n}"),
+                    10,
+                ))
+                .unwrap();
+        }
+        store
+            .upsert(tool_write(EntryKind::Fact, "later", "later fact", 11))
+            .unwrap();
+        let page = store
+            .changed_since(EntryKind::Fact, 0, "reader", 11)
+            .unwrap();
+        assert_eq!(page.len(), 24, "all ties must survive the timestamp cursor");
+        assert!(page.iter().all(|entry| entry.updated_at == 10));
+        let next = store
+            .changed_since(EntryKind::Fact, 10, "reader", 11)
+            .unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].key, "later");
+        assert!(store
+            .changed_since(EntryKind::Fact, 0, "reader", 0)
+            .unwrap()
+            .is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6550,6 +7238,7 @@ pub(crate) mod tests {
             .unwrap()
             .entry;
         let c = Citation {
+            worktree_root: None,
             path: "src/ttl.rs".into(),
             start_line: 1,
             end_line: 1,
