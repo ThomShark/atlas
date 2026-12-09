@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.6.0](https://github.com/tryatlas/atlas/compare/alpha-0.5.3...alpha-0.6.0) (2026-12-09)
+
+
+### Features
+
+* **chat:** readable permission card and arrow-key message recall ([#706](https://github.com/tryatlas/atlas/issues/706)) ([b52a847](https://github.com/tryatlas/atlas/commit/b52a847c2d627f976ed26ee2f3ef47ec42799f71))
+* **chat:** recall sent messages with the arrow keys ([8c5a3c3](https://github.com/tryatlas/atlas/commit/8c5a3c3d0a4b6f96c8c05e0b8ac6d5e7408e8bda))
+* **memory:** a displaced rule is kept and flagged for the user ([de46769](https://github.com/tryatlas/atlas/commit/de467695710bd6d8af91acb659c82192740e6846))
+* **memory:** a displaced rule is kept and flagged for the user ([#718](https://github.com/tryatlas/atlas/issues/718)) ([94abe92](https://github.com/tryatlas/atlas/commit/94abe92032889c1276a77ce9383ed6d8248e3671))
+* **memory:** sessions learn that memory changed, and can wait for it ([4836b81](https://github.com/tryatlas/atlas/commit/4836b814c09e512e41b6759ec30c21d9cc1a8a18))
+* **memory:** sessions learn that memory changed, and can wait for it ([#717](https://github.com/tryatlas/atlas/issues/717)) ([f971a36](https://github.com/tryatlas/atlas/commit/f971a369d7a8533b1207428f97411698a2729b30))
+* remove the built-in browser ([55b9e8a](https://github.com/tryatlas/atlas/commit/55b9e8afd7ad52549fe4996240c8e40662c24956))
+
+
+### Fixes
+
+* apply the 2026-11-24 codebase remediation ([06778be](https://github.com/tryatlas/atlas/commit/06778beb6fc2ae4fd157c74686f5941638fb54c4))
+* **capture:** key the sync worker test's stores by canonical path ([60df9e4](https://github.com/tryatlas/atlas/commit/60df9e4ca269a600a08889650f465bf9b74d2bd6))
+* **chat:** complete the highlighted @ mention on Tab ([123e7fe](https://github.com/tryatlas/atlas/commit/123e7fed6953ee40e22facf01e5ec2492679639a))
+* **chat:** complete the highlighted @ mention on Tab ([#705](https://github.com/tryatlas/atlas/issues/705)) ([3801cd2](https://github.com/tryatlas/atlas/commit/3801cd21f3164ed41d1af42a7bbcd85f9b80f191))
+* **chat:** name the bound agent once in permission options ([a6a6fba](https://github.com/tryatlas/atlas/commit/a6a6fba1d9b65d3358298f944bce032a11641a32))
+* **chat:** show permission requests in the transcript's words ([d9ebac3](https://github.com/tryatlas/atlas/commit/d9ebac3699440816ff9f5dde81da20aeba1dce66))
+* **editor:** keep newer edits dirty after a save finishes ([3ab817f](https://github.com/tryatlas/atlas/commit/3ab817f0fbe89616b5bd2cd9e0a15efb014b1b01))
+* **editor:** keep newer edits dirty after a save finishes ([508d13f](https://github.com/tryatlas/atlas/commit/508d13f73d1892fb989355e058650ffcd24eb907))
+* **editor:** preserve case-insensitive fallback file search ([afcea50](https://github.com/tryatlas/atlas/commit/afcea509fa73aa77956aa945d668ff14c8c8a2a7))
+* **editor:** preserve case-insensitive fallback file search ([d4f20af](https://github.com/tryatlas/atlas/commit/d4f20afaaf81a092caf37e1b8d4620f7c055eca2))
+* **engine:** name Stdio in full in the macOS-only xcode-select probe ([4edc1e8](https://github.com/tryatlas/atlas/commit/4edc1e83b90e6780bff2a0870fac6e98f8ca8d54))
+* **linux:** stop installing the native GTK menu bar ([6045a82](https://github.com/tryatlas/atlas/commit/6045a8255d69d0d1d1bc74cf60fa34fd098d4e77))
+* **memory:** search priors re-rank what the legs found and never out-vote them ([2b1e87d](https://github.com/tryatlas/atlas/commit/2b1e87d5e5103ea53acc8c96d9c7b7293f7b8d41))
+* **memory:** search priors re-rank what the legs found and never out-vote them ([#716](https://github.com/tryatlas/atlas/issues/716)) ([ca0ccff](https://github.com/tryatlas/atlas/commit/ca0ccff8a683abd4bd5bf974254536bd25bdfc63))
+* **memory:** the handoff note drops memories whose evidence is stale ([625cfe0](https://github.com/tryatlas/atlas/commit/625cfe051ccf0c24d8ead3d196cd737c57cace4f))
+* **memory:** the handoff note drops memories whose evidence is stale ([#715](https://github.com/tryatlas/atlas/issues/715)) ([884dce1](https://github.com/tryatlas/atlas/commit/884dce1918aa0173353767d296364a0eeb70b509))
+* **mock-backend:** a seeded scenario opens on a stored session ([10132f6](https://github.com/tryatlas/atlas/commit/10132f67ce75850d64d85f6968317a64253e0f16))
+* **timeline:** stop the Timeline crashing at a non-100% interface zoom ([da19d60](https://github.com/tryatlas/atlas/commit/da19d6076c38f84ade62a9509a414811ef4cea50))
+
+
+### Performance
+
+* **memory:** build and trim the handoff note in linear time ([35dc1bc](https://github.com/tryatlas/atlas/commit/35dc1bc04d8eeee35e5f4d316ad05c0e967be71f))
+* **memory:** build and trim the handoff note in linear time ([#714](https://github.com/tryatlas/atlas/issues/714)) ([d2daecb](https://github.com/tryatlas/atlas/commit/d2daecb5041a055c9983f53ee6e9a7ac7447a4f8))
+
 ## [0.5.3](https://github.com/tryatlas/atlas/compare/alpha-0.5.1...alpha-0.5.3) (2026-11-23)
 
 
